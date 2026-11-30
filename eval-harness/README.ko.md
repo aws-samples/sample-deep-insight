@@ -14,8 +14,8 @@ GitHub runner로 규칙 검사 → Factcheck → LLM Judge → Pairwise를 별�
 순차 실행합니다. 라벨을 붙일 때와 라벨이 붙은 채로 PR이 열릴 때만 실행됩니다.
 이후 새 커밋이 올라오면 평가는 다시 돌지 않고, 새 커밋을 "평가 전"(대기)으로 표시한 뒤
 라벨을 뗍니다. 라벨을 다시 붙이면 새 커밋을 평가합니다. 브랜치 push에서는 실행되지 않습니다.
-`analysis` job이 GitHub OIDC로 평가용 Runtime에서 시나리오를 실행하고
-(`run_eval.py --no-grade`), 이어서 `grade` job이 내려받은 세션으로 규칙 검사(`grade.py`)
+`analysis` job이 PR의 `managed-agentcore/`를 이미지로 빌드해 평가용 Runtime에 올린 뒤
+(`build_image.py`) GitHub OIDC로 시나리오를 실행하고 (`run_eval.py --no-grade`), 이어서 `grade` job이 내려받은 세션으로 규칙 검사(`grade.py`)
 → Factcheck → LLM Judge → Pairwise를 실행합니다. Factcheck, LLM Judge, Pairwise는
 아직 진입점만 있습니다. 설정과 자세한 내용은 [CI.md](CI.md)에 있습니다.
 

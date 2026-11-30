@@ -13,8 +13,9 @@ This version grades with rules only: no model calls, so grading is free.
 The [Eval harness GitHub Actions workflow](CI.md) runs when the
 `evaluation_needed` label is added to a pull request (or a pull request is
 opened with it). New commits are marked as not evaluated and the label is
-removed; adding it again evaluates them. An `analysis` job runs the scenario
-on the evaluation Runtime through GitHub OIDC (`run_eval.py --no-grade`), and a
+removed; adding it again evaluates them. An `analysis` job builds the pull
+request's `managed-agentcore/` into the evaluation Runtime (`build_image.py`)
+and runs the scenario there through GitHub OIDC (`run_eval.py --no-grade`), and a
 `grade` job then runs Rules (`grade.py`) → Factcheck → LLM Judge → Pairwise on
 the downloaded session. Factcheck, LLM Judge and Pairwise are still entry
 points. Setup and details: [CI.md](CI.md).
