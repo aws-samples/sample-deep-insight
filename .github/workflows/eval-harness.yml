@@ -17,6 +17,11 @@ on:
         description: Grade an existing session instead of running a new analysis (optional)
         required: false
         default: ''
+      build_image:
+        description: Build this ref's managed-agentcore/ and set it on the evaluation Runtime first
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -70,7 +75,7 @@ jobs:
         run: gh api -X DELETE "repos/$REPO/issues/$PR/labels/$LABEL"
 
   analysis:
-    name: Analysis on the evaluation Runtime
+    name: Build image and run analysis on the evaluation Runtime
     # `labeled` fires for any label, so check that this event added ours.
     # Fork PRs cannot get OIDC credentials, so only this repository's PRs run.
     if: >-
@@ -83,7 +88,8 @@ jobs:
     timeout-minutes: 60
     # Approval, allowed refs and the AWS role/Runtime variables live here.
     environment: eval-harness
-    # One evaluation Runtime: analyses from all PRs run one at a time.
+    # One evaluation Runtime: image update plus analysis, one PR at a time, so a
+    # PR never runs on another PR's image.
     concurrency:
       group: eval-harness-runtime
       cancel-in-progress: false
@@ -102,6 +108,8 @@ jobs:
       EVAL_RUNTIME_ARN: ${{ vars.EVAL_RUNTIME_ARN }}
       SCENARIO: ${{ inputs.scenario || vars.EVAL_SCENARIO || 'jungle_market_simple' }}
       SESSION_ID: ${{ inputs.session_id }}
+      # Labeled PRs always build; a manual run can skip it to evaluate the current image.
+      BUILD_IMAGE: ${{ github.event_name != 'workflow_dispatch' || inputs.build_image }}
     defaults:
       run:
         shell: bash
@@ -129,6 +137,15 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: eval-harness-${{ github.run_id }}
           role-duration-seconds: 7200
+      # The checkout is the PR's merge commit (or the dispatched ref). Its
+      # managed-agentcore/ becomes eval-<commit>, built by the eval-only
+      # CodeBuild project (never `latest`), and the evaluation Runtime is
+      # pinned to that digest. Skipped when re-grading an existing session.
+      - name: Build image and set it on the evaluation Runtime
+        id: image
+        if: env.SESSION_ID == '' && env.BUILD_IMAGE == 'true'
+        timeout-minutes: 30
+        run: python build_image.py --commit "$GITHUB_SHA"
       - name: Run analysis and download the session
         id: analysis
         run: |

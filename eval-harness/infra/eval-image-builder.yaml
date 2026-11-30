@@ -1,0 +1,151 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Image builds for the Deep Insight eval harness (eval-harness/CI.md): a
+  CodeBuild project that builds managed-agentcore/ from a source zip and pushes
+  it only as `eval-<commit>` (never `latest`, which the users' Runtime uses),
+  plus the permissions the GitHub eval-harness role needs to start that build
+  and point the evaluation Runtime at the new image. Deploy after
+  github-oidc.yaml.
+
+Parameters:
+  EcrRepositoryName:
+    Type: String
+    Default: bedrock-agentcore-deep_insight_runtime_vpc
+    Description: Repository the evaluation Runtime pulls from
+  SourceBucketName:
+    Type: String
+    Description: Bucket for source zips (the evaluation Runtime's S3_BUCKET_NAME); zips go under eval-harness/image-sources/
+  EvalRuntimeArn:
+    Type: String
+    Description: ARN of the evaluation AgentCore Runtime
+  EvalRuntimeRoleArn:
+    Type: String
+    Description: Execution role of the evaluation Runtime (UpdateAgentRuntime passes it back unchanged)
+  GitHubRoleName:
+    Type: String
+    Default: deep-insight-eval-harness-github
+    Description: Role created by github-oidc.yaml
+  ProjectName:
+    Type: String
+    Default: deep-insight-eval-image-builder
+
+Resources:
+  BuilderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: CodeBuild role for eval-harness image builds; pushes to one ECR repository
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: eval-image-builder
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/${ProjectName}*
+              - Sid: ReadSourceZip
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub arn:${AWS::Partition}:s3:::${SourceBucketName}/eval-harness/image-sources/*
+              - Sid: EcrLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: EcrPush
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${EcrRepositoryName}
+
+  Builder:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Ref ProjectName
+      Description: Builds managed-agentcore/ for the eval harness and pushes eval-<commit> tags only
+      ServiceRole: !GetAtt BuilderRole.Arn
+      TimeoutInMinutes: 30
+      Artifacts: {Type: NO_ARTIFACTS}
+      Environment:
+        # The Runtime runs on ARM64, like the existing starter-toolkit builder.
+        Type: ARM_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/amazonlinux2-aarch64-standard:3.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - Name: ECR_URI
+            Value: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepositoryName}
+          - Name: IMAGE_TAG
+            Value: set-per-build
+      Source:
+        Type: S3
+        # Overridden per build (sourceLocationOverride); kept valid for the console.
+        Location: !Sub ${SourceBucketName}/eval-harness/image-sources/placeholder.zip
+        BuildSpec: |
+          version: 0.2
+          phases:
+            pre_build:
+              commands:
+                # Only eval-* tags: this project must never overwrite `latest`.
+                - case "$IMAGE_TAG" in eval-*) ;; *) echo "IMAGE_TAG must start with eval-, got '$IMAGE_TAG'"; exit 1 ;; esac
+                - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "${ECR_URI%%/*}"
+            build:
+              commands:
+                - docker build -t "$ECR_URI:$IMAGE_TAG" .
+                - docker push "$ECR_URI:$IMAGE_TAG"
+
+  GitHubRoleBuildPermissions:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: !Ref GitHubRoleName
+      PolicyName: eval-harness-build-image
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: UploadSourceZip
+            Effect: Allow
+            Action: s3:PutObject
+            Resource: !Sub arn:${AWS::Partition}:s3:::${SourceBucketName}/eval-harness/image-sources/*
+          - Sid: RunBuild
+            Effect: Allow
+            Action: [codebuild:StartBuild, codebuild:BatchGetBuilds]
+            Resource: !GetAtt Builder.Arn
+          - Sid: ReadBuildLogs
+            Effect: Allow
+            Action: logs:GetLogEvents
+            Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/${ProjectName}:*
+          - Sid: FindImage
+            Effect: Allow
+            Action: ecr:DescribeImages
+            Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${EcrRepositoryName}
+          - Sid: SetEvalRuntimeImage
+            Effect: Allow
+            Action: bedrock-agentcore:UpdateAgentRuntime
+            Resource: !Ref EvalRuntimeArn
+          - Sid: FindEvalRuntime
+            Effect: Allow
+            Action: bedrock-agentcore:ListAgentRuntimes
+            Resource: "*"
+          - Sid: PassEvalRuntimeRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !Ref EvalRuntimeRoleArn
+            Condition:
+              StringEquals:
+                iam:PassedToService: bedrock-agentcore.amazonaws.com
+
+Outputs:
+  ProjectName:
+    Description: Set as the eval-harness environment variable EVAL_IMAGE_BUILDER (optional; this is the default)
+    Value: !Ref Builder
