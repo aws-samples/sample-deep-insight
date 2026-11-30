@@ -1,4 +1,5 @@
 """run_eval.py and compare.py against a fake runtime stream and a fake S3."""
+import hashlib
 import json
 import shutil
 import types
@@ -6,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from botocore.exceptions import ClientError
 
 import compare
 import run_eval
@@ -33,9 +35,16 @@ class FakeS3:
     def __init__(self, session_dir, session_id):
         self.session_dir, self.session_id = Path(session_dir), session_id
         self.feedback, self.uploads = [], []
+        self.objects = {}  # key -> ETag (MD5 of the bytes, as for a single-part upload)
 
     def upload_file(self, path, bucket, key):
         self.uploads.append((Path(path).name, bucket, key))
+        self.objects[key] = hashlib.md5(Path(path).read_bytes()).hexdigest()
+
+    def head_object(self, Bucket, Key):
+        if Key not in self.objects:
+            raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+        return {"ETag": f'"{self.objects[Key]}"'}
 
     def put_object(self, Bucket, Key, Body, **_):
         self.feedback.append((Bucket, Key, json.loads(Body)))
@@ -67,14 +76,20 @@ def events(n_reviews, session_id="sess-1"):
     return out
 
 
-def run(tmp_path, scenario_name, n_reviews, reported_session="sess-1", fallback=False):
+def run(tmp_path, scenario_name, n_reviews, reported_session="sess-1", fallback=False,
+        job_status="Success", no_grade=False, session_id=None):
     session = make_run.make_clean_run(tmp_path / "session")
+    if job_status is not None:  # the runtime writes it before releasing workflow_complete
+        (session / "output").mkdir(exist_ok=True)
+        (session / "output" / "job_status.json").write_text(json.dumps({"status": job_status}))
     s3 = FakeS3(session, "sess-1")
     agentcore = FakeAgentCore(events(n_reviews, reported_session))
-    args = types.SimpleNamespace(tag="t", runtime_arn="arn:x", bucket="bucket-x", timeout=60, allow_session_fallback=fallback)
+    args = types.SimpleNamespace(tag="t", runtime_arn="arn:x", bucket="bucket-x", timeout=60, allow_session_fallback=fallback,
+                                 no_grade=no_grade, session_id=session_id)
     run_dir = tmp_path / "eval_results" / "t" / "r1"
     scenario = load_scenario(scenario_name)
-    scenario["data_directory"] = run_eval.upload_data(s3, args.bucket, scenario_name, scenario["upload"])
+    if not session_id:
+        scenario["data_directory"] = run_eval.upload_data(s3, args.bucket, scenario_name, scenario["upload"])
     meta, scores = run_eval.run_once(args, scenario_name, scenario, run_dir, (agentcore, s3))
     return meta, scores, s3, agentcore, run_dir
 
@@ -117,6 +132,41 @@ def test_session_fallback_is_opt_in_and_flagged(tmp_path):
     meta, scores, *_ = run(tmp_path, "jungle_market_simple", n_reviews=1, reported_session="", fallback=True)
     assert meta["session_id"] == "sess-1" and meta["session_id_source"] == "s3_newest_after_start"
     assert "another run" in scores["warning"]
+
+
+@pytest.mark.parametrize(("written", "status"), [("Failed", "job_status_failed"), (None, "job_status_missing")])
+def test_completed_needs_job_status_success(tmp_path, written, status):
+    """workflow_complete alone is not enough: the session's job_status.json must say Success."""
+    meta, scores, *_ = run(tmp_path, "jungle_market_simple", n_reviews=1, job_status=written)
+    assert meta["status"] == status and meta["job_status"] == written
+    assert not scores["core_pass"] and scores["core_fail_reasons"][0] == "status"
+
+
+def test_no_grade_downloads_but_does_not_grade(tmp_path):
+    meta, scores, _, _, run_dir = run(tmp_path, "jungle_market_simple", n_reviews=1, no_grade=True)
+    assert scores is None and not (run_dir / "scores.json").exists()
+    assert meta["status"] == "completed" and meta["job_status"] == "Success" and meta["artifact_files"] > 0
+    assert json.loads((run_dir / "run.json").read_text())["status"] == "completed"
+    assert (run_dir / "artifacts" / "citations.json").is_file()
+
+
+def test_session_id_downloads_without_invoking(tmp_path):
+    meta, scores, s3, agentcore, _ = run(tmp_path, "jungle_market_simple", n_reviews=1, session_id="sess-1")
+    assert agentcore.payload is None and s3.uploads == [] and s3.feedback == []
+    assert meta["status"] == "completed" and meta["session_id_source"] == "given"
+    assert scores["core_pass"], scores["core_fail_reasons"]
+
+
+def test_unchanged_data_is_not_uploaded_again(tmp_path):
+    s3 = FakeS3(tmp_path, "sess-1")
+    files = load_scenario("jungle_market_simple")["upload"]
+    first = run_eval.upload_data(s3, "bucket-x", "jungle_market_simple", files)
+    assert len(s3.uploads) == 2
+    assert run_eval.upload_data(s3, "bucket-x", "jungle_market_simple", files) == first
+    assert len(s3.uploads) == 2  # same bytes already in S3
+    s3.objects[next(iter(s3.objects))] = "stale"
+    run_eval.upload_data(s3, "bucket-x", "jungle_market_simple", files)
+    assert len(s3.uploads) == 3  # only the changed file goes up
 
 
 def _tag(tmp_path, tag, rows, configs=None):

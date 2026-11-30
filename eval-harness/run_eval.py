@@ -17,6 +17,15 @@ Usage:
     python run_eval.py --scenario jungle_market --repeat 5 --tag baseline \\
         --runtime-arn arn:aws:bedrock-agentcore:... [--region us-west-2]
 
+    # CI (eval-harness/CI.md): run and download only; grading is a later job
+    python run_eval.py --scenario jungle_market_simple --tag ci --no-grade
+    # download an existing session again without invoking the runtime
+    python run_eval.py --scenario jungle_market_simple --tag ci --no-grade --session-id <id>
+
+A run counts as completed only when the stream ends with workflow_complete
+carrying a session_id AND that session's output/job_status.json says Success
+(the runtime writes it before releasing workflow_complete).
+
 Test-split scenarios (moon_market, see scenarios.yaml) run only with
 --allow-test: they are for a release check, and looking at their results
 while tuning makes them a second dev set.
@@ -25,6 +34,7 @@ The invoke and feedback logic mirrors managed-agentcore/02_invoke_agentcore_runt
 which can't be imported (it parses CLI args and loads .env at import time).
 """
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -36,6 +46,7 @@ from pathlib import Path
 
 import boto3
 from botocore.config import Config
+from botocore.exceptions import ClientError
 from dotenv import dotenv_values
 
 HERE = Path(__file__).resolve().parent
@@ -87,6 +98,7 @@ def runtime_config(region, runtime_arn):
     env = r.get("environmentVariables", {}) or {}
     return {
         "runtime_version": r.get("agentRuntimeVersion"),
+        "runtime_image": ((r.get("agentRuntimeArtifact") or {}).get("containerConfiguration") or {}).get("containerUri"),
         "runtime_updated_at": str(r.get("lastUpdatedAt")),
         "models": {k: v for k, v in sorted(env.items()) if k.endswith("_MODEL_ID")},
     }
@@ -139,8 +151,46 @@ def upload_data(s3, bucket, scenario_name, files):
     prefix = f"uploads/eval-{scenario_name.replace('_', '-')}/"
     for f in files:
         path = (HERE / f).resolve()
-        s3.upload_file(str(path), bucket, prefix + path.name)
+        key = prefix + path.name
+        if not same_object(s3, bucket, key, path):
+            s3.upload_file(str(path), bucket, key)
     return f"s3://{bucket}/{prefix}"
+
+
+def same_object(s3, bucket, key, path):
+    """True if S3 already holds exactly this file, so the upload can be skipped.
+
+    The data rarely changes, but the copy in S3 must match the checkout: the
+    recompute grader recalculates from the local CSV. For a single-part upload
+    the ETag is the MD5 of the bytes; a multipart ETag never matches, so such a
+    file is simply uploaded again.
+    """
+    try:
+        etag = s3.head_object(Bucket=bucket, Key=key)["ETag"].strip('"')
+    except ClientError:
+        return False
+    return etag == hashlib.md5(path.read_bytes()).hexdigest()
+
+
+def job_status(run_dir):
+    """The runtime's own verdict for the session (output/job_status.json), or None."""
+    path = Path(run_dir) / "s3" / "output" / "job_status.json"
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8")).get("status")
+    except (json.JSONDecodeError, OSError):
+        return "unreadable"
+
+
+def ci_info():
+    """Where this run came from when it ran in GitHub Actions."""
+    env = os.environ
+    if not env.get("GITHUB_RUN_ID"):
+        return {}
+    return {"github_run_id": env["GITHUB_RUN_ID"], "github_sha": env.get("GITHUB_SHA"),
+            "github_ref": env.get("GITHUB_REF"), "github_event": env.get("GITHUB_EVENT_NAME"),
+            "github_run_url": f"{env.get('GITHUB_SERVER_URL')}/{env.get('GITHUB_REPOSITORY')}/actions/runs/{env['GITHUB_RUN_ID']}"}
 
 
 def run_once(args, scenario_name, scenario, run_dir, clients):
@@ -155,8 +205,24 @@ def run_once(args, scenario_name, scenario, run_dir, clients):
     start = time.monotonic()
     started_at = datetime.now(timezone.utc)
     meta["started_at"] = started_at.isoformat()
-    payload = {"prompt": scenario["query"].strip(), "data_directory": scenario["data_directory"]}
+    payload = {"prompt": scenario["query"].strip(), "data_directory": scenario.get("data_directory")}
 
+    if getattr(args, "session_id", None):
+        # Re-download a finished session; job_status.json below decides whether it completed.
+        meta.update(status="completed", session_id=args.session_id, session_id_source="given")
+    else:
+        _invoke(args, scenario, payload, run_dir, (agentcore, s3), meta, feedback_queue, usage,
+                agent_first, agent_last, calls, start)
+    _finish(args, scenario, run_dir, s3, meta, usage, agent_first, agent_last, calls, start, started_at)
+    if getattr(args, "no_grade", False):
+        return meta, None
+    result = grade_run(run_dir, scenario["csv"], scenario)
+    (run_dir / "scores.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return meta, result["scores"]
+
+
+def _invoke(args, scenario, payload, run_dir, clients, meta, feedback_queue, usage, agent_first, agent_last, calls, start):
+    agentcore, s3 = clients
     try:
         resp = agentcore.invoke_agent_runtime(agentRuntimeArn=args.runtime_arn, qualifier="DEFAULT", payload=json.dumps(payload))
         with open(run_dir / "events.jsonl", "w", encoding="utf-8") as events:
@@ -202,6 +268,8 @@ def run_once(args, scenario_name, scenario, run_dir, clients):
         meta["status"] = "error"
         meta["error"] = f"{type(e).__name__}: {e}"
 
+
+def _finish(args, scenario, run_dir, s3, meta, usage, agent_first, agent_last, calls, start, started_at):
     meta["duration_s"] = round(time.monotonic() - start, 1)
     meta["agent_calls"] = dict(sorted(calls.items()))
     # first-to-last event per agent; an agent called several times spans the gaps too
@@ -223,12 +291,14 @@ def run_once(args, scenario_name, scenario, run_dir, clients):
     except Exception as e:
         meta["artifact_error"] = f"{type(e).__name__}: {e}"
 
+    # workflow_complete alone is not proof: the runtime's job_status.json must say Success.
+    if sid:
+        meta["job_status"] = job_status(run_dir)
+        if meta["status"] == "completed" and meta["job_status"] != "Success":
+            meta["status"] = f"job_status_{(meta['job_status'] or 'missing').lower()}"
+
     (run_dir / "usage.json").write_text(json.dumps({"by_agent": dict(usage)}, indent=2, ensure_ascii=False), encoding="utf-8")
     (run_dir / "run.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    result = grade_run(run_dir, scenario["csv"], scenario)
-    (run_dir / "scores.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    return meta, result["scores"]
 
 
 def refuse_test_split(scenarios, allow_test):
@@ -260,7 +330,13 @@ def main():
     ap.add_argument("--timeout", type=int, default=3600, help="seconds per run")
     ap.add_argument("--allow-session-fallback", action="store_true",
                     help="if the runtime reports no session_id, grade the newest S3 session (only for a bucket nobody else uses)")
+    ap.add_argument("--no-grade", action="store_true",
+                    help="run and download only; exit status says whether every run completed (CI grades in a later job)")
+    ap.add_argument("--session-id",
+                    help="don't invoke the runtime: download this finished session (one scenario, one repeat)")
     args = ap.parse_args()
+    if args.session_id and (len(args.scenario) != 1 or args.repeat != 1):
+        ap.error("--session-id takes exactly one --scenario and --repeat 1")
     scenarios = {name: load_scenario(name) for name in args.scenario}
     if (refused := refuse_test_split(scenarios, args.allow_test)):
         ap.error(refused)
@@ -270,7 +346,8 @@ def main():
         ap.error("this is the users' runtime (managed-agentcore/.env RUNTIME_ARN); evals belong on the eval runtime "
                  "(`eval_runtime.py create`). Pass --allow-users-runtime to run here anyway.")
 
-    cfg = {**git_info(), "runtime_arn": args.runtime_arn, "region": args.region, **runtime_config(args.region, args.runtime_arn)}
+    cfg = {**git_info(), **ci_info(), "runtime_arn": args.runtime_arn, "region": args.region,
+           **runtime_config(args.region, args.runtime_arn)}
     if not args.bucket:
         args.bucket = _runtime_bucket(args.region, args.runtime_arn)
     if not args.bucket:
@@ -286,7 +363,7 @@ def main():
 
     failures = 0
     for name, scenario in scenarios.items():
-        if scenario.get("upload"):
+        if scenario.get("upload") and not args.session_id:
             scenario["data_directory"] = upload_data(s3, args.bucket, name, scenario["upload"])
             log(f"{name}: data uploaded to {scenario['data_directory']}")
         for i in range(args.first_repeat, args.first_repeat + args.repeat):
@@ -294,6 +371,14 @@ def main():
             log(f"{name} run {i} ({i - args.first_repeat + 1}/{args.repeat}) → {run_dir.relative_to(HERE)}")
             meta, s = run_once(args, name, scenario, run_dir, (agentcore, s3))
             (run_dir / "config.json").write_text(json.dumps({**cfg, "bucket": args.bucket, "scenario": name}, indent=2, ensure_ascii=False), encoding="utf-8")
+            if s is None:  # --no-grade
+                ok = meta["status"] == "completed" and meta.get("artifact_files", 0) > 0
+                failures += not ok
+                log(f"  {meta['status']} in {meta['duration_s']:.0f}s · session {meta.get('session_id')} · "
+                    f"job_status {meta.get('job_status')} · {meta.get('artifact_files', 0)} files"
+                    + (f" · {meta['error']}" if meta.get("error") else "")
+                    + (f" · {meta['artifact_error']}" if meta.get("artifact_error") else ""))
+                continue
             failures += not s["core_pass"]
             cost = f"${s['cost_usd']:.2f}" + ("" if s.get("cost_complete") else "+?") if "cost_usd" in s else "n/a"
             log(f"  {meta['status']} in {meta['duration_s']:.0f}s · {cost} · core_pass={s['core_pass']}"

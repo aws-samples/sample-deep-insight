@@ -51,107 +51,111 @@ Limits:
 ### Full evaluation
 
 ```text
-Full evaluation triggered
-  → Deploy the matching evaluation image if the analysis revision changed
-  → Invoke the evaluation AgentCore Runtime once
-  → Wait for successful analysis completion
-  → Download that run's reports, citations, execution logs and usage
-  → Rules → Factcheck → LLM Judge → Pairwise (on the GitHub runner)
-  → Upload evaluation results
+evaluation_needed label (or manual run)
+  → analysis job  (environment eval-harness, OIDC, about 13 to 25 minutes)
+       run_eval.py --no-grade: upload the scenario data if it changed,
+       invoke the evaluation Runtime once, answer plan reviews,
+       wait for workflow_complete, download the session, check job_status.json
+       → upload the run folder as the `eval-run` artifact
+  → grade job     (needs: analysis, no AWS access)
+       download `eval-run` → Rules (grade.py) → Factcheck → LLM Judge → Pairwise
+       → job summary, `eval-scores` artifact, final commit status
 ```
 
-Run only one full evaluation at a time across all branches. Serialize the full
-workflow, including any image update before analysis. There is one evaluation
-Runtime, so concurrent updates could make one branch run another branch's code.
+The two jobs run on separate runners. `needs: analysis` starts `grade` only
+after `analysis` succeeded, and the run folder travels between them as an
+artifact. Splitting them means a grader problem can be fixed and re-run with
+"Re-run failed jobs" without repeating the analysis, AWS credentials and the
+environment approval apply only to `analysis`, and only `analysis` has to be
+serialized.
 
-This is supported by GitHub Actions: steps in one job execute in order, and
-subsequent steps normally run only after earlier steps succeed. If Runtime
-execution is moved to a separate job later, the evaluation job can use `needs`
-to wait for it and download the artifacts it uploaded.
+There is one evaluation Runtime, so `analysis` uses a repository-wide
+`concurrency` group (`eval-harness-runtime`, `cancel-in-progress: false`):
+analyses from different pull requests run one at a time. GitHub keeps at most
+one pending run per group, so a third request while one runs and one waits
+replaces the waiting one.
 
-A Runtime callback that starts a new workflow is unnecessary for this design.
-The original Actions job can keep the Runtime invocation stream open until
-completion, then continue with its next step. For a long asynchronous run,
-that step can instead poll a durable status record until it reaches success or
-failure; accepting a request is not a completion signal.
+The run counts as completed only when the stream ends with `workflow_complete`
+carrying a session ID **and** the session's `output/job_status.json` says
+`Success`. The Runtime writes that file before it releases
+`workflow_complete`. If the response stream breaks, the Runtime stops the run
+(and records `Failed`), so there is nothing to wait for: `analysis` fails.
 
 ## Implemented now
 
-Runtime integration is **deferred**. The current workflow is an evaluator
-entry-point smoke check, not a Runtime-to-Actions integration test.
+- **Triggers** as above. `mark-not-evaluated` handles new commits.
+  `analysis` runs for `labeled` (our label only), `opened` with the label, and
+  manual `workflow_dispatch`; pull requests from forks never reach it.
+- **Manual run inputs:** `scenario` (empty means the `EVAL_SCENARIO`
+  variable) and `session_id` (download and grade an existing session without a
+  new analysis).
+- **`run_eval.py`**
+  - `--no-grade`: run and download only. The exit status is 0 only if every
+    run completed (see above) and downloaded at least one file.
+  - `--session-id`: download an existing session instead of invoking the
+    Runtime (one scenario, `--repeat 1`).
+  - Scenario data is uploaded only when the S3 copy differs from the checkout
+    (MD5 against the single-part ETag), so it always matches the CSV the
+    recompute grader reads, without re-uploading the same 1.8 MB every run.
+  - `config.json` also records the Runtime image and, in Actions, the run ID,
+    ref and run URL.
+- **`grade`**: Rules is the existing rule grader (`grade.py`, exit 1 when
+  `core_pass` is false). Factcheck, LLM Judge and Pairwise are entry points
+  that receive the run folder and print Hello World. `ci_summary.py` writes the
+  run and score table to the job summary.
+- **Commit status** `Eval harness / evaluated commit`: pending when
+  `analysis` starts, failure or error if it does not complete, and success,
+  failure or error when `grade` ends.
+- **Timeouts:** `analysis` 60 minutes (`run_eval.py --timeout 3000`), `grade`
+  15 minutes.
 
-- The `pull_request` trigger listens for `opened`, `labeled` and
-  `synchronize`. The `evaluate` job runs for `labeled` only when the label
-  just added is `evaluation_needed` (an unrelated label starts nothing), and
-  for `opened` only when the pull request has the label. `synchronize` runs
-  only the `mark-not-evaluated` job described above. Manual
-  `workflow_dispatch` runs `evaluate`.
-- Events that start or invalidate an evaluation share one `concurrency`
-  group per pull request, so a new commit or a re-added label cancels an
-  evaluation still in progress. Other events get their own group. When the
-  Runtime is connected, the full evaluation needs a repository-wide group
-  instead (see above).
-- Write permissions are per job: `mark-not-evaluated` gets `statuses`,
-  `issues` and `pull-requests` write; `evaluate` gets `statuses` write.
-  The workflow default stays `contents: read`.
-- For a pull request from a fork, `pull_request` runs with a read-only token,
-  no secrets and no OIDC credentials. The current job needs none of them.
-  Before adding the AWS steps, restrict them to pull requests from this
-  repository.
-- One Ubuntu job checks out the pull request's merge commit (or the selected
-  ref for a manual run) and sets up Python 3.12.
-- Four ordinary steps run the checked-out scripts on the GitHub runner:
+### Configuration
 
-| Order | Actions step | Command | Log |
-|---|---|---|---|
-| 1 | Rules | `python graders/rules.py` | `results/rules.log` |
-| 2 | Factcheck | `python graders/factcheck.py` | `results/factcheck.log` |
-| 3 | LLM Judge | `python graders/judge.py` | `results/judge.log` |
-| 4 | Pairwise | `python graders/pairwise.py` | `results/pairwise.log` |
+GitHub environment `eval-harness`:
 
-All four scripts currently print Hello World. They do not read analysis
-artifacts, evaluate reports, call models or compare baselines yet. No matrix,
-background process, AWS login or Runtime invocation is used. Python's standard
-library is sufficient for these entry points, so no dependency install is
-needed yet.
+| Variable | Value |
+|---|---|
+| `EVAL_AWS_ROLE_ARN` | role from `infra/github-oidc.yaml` |
+| `EVAL_RUNTIME_ARN` | evaluation Runtime (`eval_runtime.py create`) |
+| `EVAL_REGION` | `us-west-2` |
+| `EVAL_SCENARIO` | scenario for labeled runs, e.g. `jungle_market_simple` |
 
-Each evaluator has a one-minute step timeout. The explicit Bash shell enables
-`pipefail`, so a failed Python command is not hidden by `tee`. A failed or timed
-out evaluator stops the remaining evaluator steps; logs from the steps that
-ran are uploaded with `if: always()` as the `eval-evaluator-logs` artifact.
-These are script logs, not grading scores. Revisit timeouts and dependencies
-when implementing the real evaluators.
+The environment's required reviewers approve each `analysis` run. Its
+deployment branch policy must allow the refs the workflow runs on: for
+`pull_request` events that is `refs/pull/<number>/merge`, so add the pattern
+`refs/pull/*/merge`; for manual runs, the selected branch.
 
-## Deferred Runtime connection
+AWS side, once per account (`infra/github-oidc.yaml`):
 
-Add the following Runtime and artifact steps to the full-evaluation workflow
-before its Rules step:
+```bash
+aws cloudformation deploy --region us-west-2 \
+  --stack-name deep-insight-eval-harness-github \
+  --template-file eval-harness/infra/github-oidc.yaml \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides EvalRuntimeArn=<eval runtime ARN> BucketName=<its S3_BUCKET_NAME>
+```
 
-1. Obtain AWS credentials through OIDC and the protected `eval-harness`
-   environment, then invoke the **analysis** entry point on the evaluation
-   Runtime once. Run the evaluators on the GitHub runner.
-2. Wait for an explicit successful terminal event (`workflow_complete` in the
-   current analysis stream) and validate the run/session ID. Stop on a failed,
-   incomplete or timed out run; HTTP 200 alone is insufficient.
-3. Fetch only that session's artifacts and write a manifest containing the
-   run/session ID, S3 location, deployed Runtime version/image and code revision.
-   All four evaluators must consume that same run's files.
-4. Pass the local artifact directory or manifest to each evaluator, implement
-   their grading logic, and retain the manifest and scores as Actions artifacts.
+It creates the GitHub OIDC provider (skip with `CreateOidcProvider=false` if
+the account has one) and a role that only
+`repo:aws-samples/sample-deep-insight:environment:eval-harness` can assume,
+for at most 2 hours. The role can invoke the evaluation Runtime, read its
+configuration, put and get `uploads/eval-*` and `deep-insight/feedback/*`, and
+list and get `deep-insight/fargate_sessions/*`. It cannot invoke the Runtime
+that serves users.
 
-`run_eval.py` already contains analysis invocation, automatic plan-review
-feedback, completion-event handling and S3 download logic. It also calls
-`grade.py` automatically; separate generation/download from grading before
-using it as the upstream stage here. The existing invocation-only OIDC role
-will also need appropriately scoped permissions for any chosen S3 feedback,
-upload and download operations. Those changes are deferred with the connection.
+### Not done yet
 
-New commits on the pull request update the scripts checked out by Actions.
-They do **not** rebuild or redeploy an AgentCore Runtime image. If analysis code changes are to be
-measured, deploy the matching evaluation image before invoking it and record
-its revision separately from the Actions checkout revision.
+- New pull request commits are **not** built into the evaluation Runtime: it
+  runs whatever image is set (`eval_runtime.py set-image`), and `config.json`
+  records which. Building the pull request's code and setting the image before
+  `analysis` is the next step.
+- Agent-level unit runs with planted errors, the real Factcheck, LLM Judge and
+  Pairwise graders, Langfuse logging and a merge-blocking verdict (#175).
 
 ## References
 
 - [GitHub Actions workflow syntax: steps and job dependencies](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax)
+- [Using jobs: `needs`](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-jobs)
+- [Deployment environments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+- [Configuring OpenID Connect in AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws)
 - [Events that trigger workflows: pull_request](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
