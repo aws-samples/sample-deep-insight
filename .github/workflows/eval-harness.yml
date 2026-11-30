@@ -27,9 +27,7 @@ jobs:
           python-version: '3.12'
       - name: Prepare evaluator logs
         run: mkdir -p results
-      # Runtime integration is deferred. Before connecting real evaluations,
-      # insert Runtime invocation, successful completion validation, and artifact
-      # download here. These steps currently check Hello World entry points only.
+      # See eval-harness/CI.md for the planned push checks and full evaluation.
       - name: Rules
         timeout-minutes: 1
         run: python graders/rules.py | tee results/rules.log

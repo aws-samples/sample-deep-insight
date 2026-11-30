@@ -12,9 +12,9 @@ Deep Insight의 자동 채점표입니다. 코드, 프롬프트, 모델을 바�
 [Eval harness GitHub Actions](CI.md)는 브랜치 push 시 GitHub runner에서
 규칙 검사 → Factcheck → LLM Judge → Pairwise를 별도 step으로 순차 실행합니다.
 현재는 각 파일이 Hello World를 출력하는 진입점 확인 단계입니다.
-Runtime 연결은 보류했습니다. 최종 구조에서는 평가용 Runtime의 분석을 호출하고,
-성공적으로 완료된 뒤 산출물을 내려받아 이 네 단계를 실행합니다.
-현재 워크플로는 AWS를 호출하지 않으며, 실제 평가 로직은 이후에 추가합니다.
+이후에는 모든 push에서 단위 테스트와 고정된 산출물 평가를 실행합니다.
+별도의 전체 평가에서는 평가용 Runtime의 분석이 성공적으로 완료된 뒤
+산출물을 내려받아 네 평가기를 실행합니다. 현재 워크플로는 AWS를 호출하지 않습니다.
 
 ## 구성
 

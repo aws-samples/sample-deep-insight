@@ -2,15 +2,32 @@
 
 ## Intended flow
 
+### Checks on every push
+
+Run unit tests and the four evaluators on fixed analysis artifacts (fixtures)
+on the GitHub runner. These checks should finish within a few minutes without
+invoking the analysis Runtime.
+
+### Full evaluation
+
+Run the full evaluation (about 30 minutes) only when an evaluation label is
+added to a PR targeting `main`, on manual dispatch, or on a daily schedule.
+The evaluation Runtime shares Fargate and Bedrock quotas with the Runtime that
+serves users.
+
 ```text
-Code pushed to a branch
-  → GitHub Actions starts
+Full evaluation triggered
+  → Deploy the matching evaluation image if the analysis revision changed
   → Invoke the evaluation AgentCore Runtime once
   → Wait for successful analysis completion
   → Download that run's reports, citations, execution logs and usage
   → Rules → Factcheck → LLM Judge → Pairwise (on the GitHub runner)
   → Upload evaluation results
 ```
+
+Run only one full evaluation at a time across all branches. Serialize the full
+workflow, including any image update before analysis. There is one evaluation
+Runtime, so concurrent updates could make one branch run another branch's code.
 
 This is supported by GitHub Actions: steps in one job execute in order, and
 subsequent steps normally run only after earlier steps succeed. If Runtime
@@ -56,13 +73,12 @@ when implementing the real evaluators.
 
 ## Deferred Runtime connection
 
-Insert the following work before the Rules step, at the comment in
-`.github/workflows/eval-harness.yml`:
+Add the following Runtime and artifact steps to the full-evaluation workflow
+before its Rules step:
 
 1. Obtain AWS credentials through OIDC and the protected `eval-harness`
    environment, then invoke the **analysis** entry point on the evaluation
-   Runtime once. Do not invoke the old batch evaluator dispatcher, which would
-   run the same evaluators again inside the container.
+   Runtime once. Run the evaluators on the GitHub runner.
 2. Wait for an explicit successful terminal event (`workflow_complete` in the
    current analysis stream) and validate the run/session ID. Stop on a failed,
    incomplete or timed out run; HTTP 200 alone is insufficient.
@@ -83,12 +99,6 @@ A code push updates the scripts checked out by Actions. It does **not** rebuild
 or redeploy an AgentCore Runtime image. If analysis code changes are to be
 measured, deploy the matching evaluation image before invoking it and record
 its revision separately from the Actions checkout revision.
-
-The old `runtime.py`, `Dockerfile` and `invoke_runtime.py` remain available for
-the previously deployed Runtime-side Hello World dispatcher. The new Actions
-workflow does not call them. Their earlier AWS execution results do not verify
-the newly proposed Runtime → Actions handoff. No Runtime redeploy, AWS invocation
-or end-to-end handoff validation is part of this change.
 
 ## References
 

@@ -12,11 +12,10 @@ better":
 This version grades with rules only: no model calls, so grading is free.
 The [Eval harness GitHub Actions workflow](CI.md) runs on branch pushes and
 executes Rules → Factcheck → LLM Judge → Pairwise as four sequential steps on
-the GitHub runner. Each currently prints Hello World; evaluation logic will
-be added in later steps. Runtime integration is deferred: the intended flow
+the GitHub runner. Each currently prints Hello World. The planned push checks
+will run unit tests and evaluate fixed artifacts. A separate full evaluation
 will invoke the analysis Runtime, wait for successful completion, and download
-its artifacts before starting these steps. The current workflow checks only
-the evaluator entry points and does not call AWS.
+its artifacts for the evaluators. The current smoke checks do not call AWS.
 
 ## What it is
 
