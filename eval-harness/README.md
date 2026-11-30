@@ -13,11 +13,11 @@ This version grades with rules only: no model calls, so grading is free.
 The [Eval harness GitHub Actions workflow](CI.md) runs when the
 `evaluation_needed` label is added to a pull request (or a pull request is
 opened with it). New commits are marked as not evaluated and the label is
-removed; adding it again evaluates them. It executes Rules →
-Factcheck → LLM Judge → Pairwise as four sequential steps on the GitHub
-runner. Each currently prints Hello World. The full evaluation will invoke the
-analysis Runtime, wait for successful completion, and download its artifacts
-for the evaluators. The current smoke checks do not call AWS.
+removed; adding it again evaluates them. An `analysis` job runs the scenario
+on the evaluation Runtime through GitHub OIDC (`run_eval.py --no-grade`), and a
+`grade` job then runs Rules (`grade.py`) → Factcheck → LLM Judge → Pairwise on
+the downloaded session. Factcheck, LLM Judge and Pairwise are still entry
+points. Setup and details: [CI.md](CI.md).
 
 ## What it is
 

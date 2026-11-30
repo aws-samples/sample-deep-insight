@@ -1,0 +1,98 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  GitHub Actions access for the Deep Insight eval harness (eval-harness/CI.md):
+  a GitHub OIDC identity provider and one role that only the repository's
+  `eval-harness` environment can assume. The role can invoke the evaluation
+  Runtime and read/write the S3 prefixes run_eval.py uses; it cannot invoke
+  the Runtime that serves users.
+
+Parameters:
+  EvalRuntimeArn:
+    Type: String
+    Description: ARN of the evaluation AgentCore Runtime (eval_runtime.py create)
+  BucketName:
+    Type: String
+    Description: S3 bucket of the evaluation Runtime (its S3_BUCKET_NAME)
+  GitHubRepository:
+    Type: String
+    Default: aws-samples/sample-deep-insight
+  GitHubEnvironment:
+    Type: String
+    Default: eval-harness
+  CreateOidcProvider:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+    Description: "false if the account already has token.actions.githubusercontent.com"
+  RoleName:
+    Type: String
+    Default: deep-insight-eval-harness-github
+
+Conditions:
+  MakeProvider: !Equals [!Ref CreateOidcProvider, "true"]
+
+Resources:
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: MakeProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  EvalHarnessRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      Description: GitHub Actions eval-harness environment; eval Runtime and its S3 prefixes only
+      # A full evaluation takes about 30 minutes; leave room for queueing and download.
+      MaxSessionDuration: 7200
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepository}:environment:${GitHubEnvironment}
+      Policies:
+        - PolicyName: eval-harness
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: InvokeEvalRuntime
+                Effect: Allow
+                Action: bedrock-agentcore:InvokeAgentRuntime
+                Resource:
+                  - !Ref EvalRuntimeArn
+                  - !Sub ${EvalRuntimeArn}/runtime-endpoint/*
+              - Sid: ReadEvalRuntimeConfig
+                Effect: Allow
+                Action: bedrock-agentcore:GetAgentRuntime
+                Resource: !Ref EvalRuntimeArn
+              - Sid: ScenarioDataAndPlanFeedback
+                Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:::${BucketName}/uploads/eval-*
+                  - !Sub arn:${AWS::Partition}:s3:::${BucketName}/deep-insight/feedback/*
+              - Sid: ReadSessionArtifacts
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${BucketName}/deep-insight/fargate_sessions/*
+              - Sid: ListSessionArtifacts
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:${AWS::Partition}:s3:::${BucketName}
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - deep-insight/fargate_sessions/*
+                      - uploads/eval-*
+
+Outputs:
+  RoleArn:
+    Description: Set as the eval-harness environment variable EVAL_AWS_ROLE_ARN
+    Value: !GetAtt EvalHarnessRole.Arn
