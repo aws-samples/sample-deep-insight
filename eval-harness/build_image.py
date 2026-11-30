@@ -42,6 +42,14 @@ def log(msg):
     print(msg, flush=True)
 
 
+def region_of(arn):
+    """arn:aws:bedrock-agentcore:<region>:<account>:runtime/<id>"""
+    parts = arn.split(":")
+    if len(parts) < 6 or not parts[3]:
+        raise SystemExit(f"not a Runtime ARN: {arn!r}")
+    return parts[3]
+
+
 def image_tag(commit):
     if len(commit) < 12:
         raise SystemExit(f"commit {commit!r} is too short for an image tag")
@@ -146,11 +154,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--commit", required=True, help="commit whose managed-agentcore/ is checked out (HEAD)")
     ap.add_argument("--runtime-arn", default=os.environ.get("EVAL_RUNTIME_ARN"))
-    ap.add_argument("--region", default=os.environ.get("EVAL_REGION") or os.environ.get("AWS_REGION") or "us-west-2")
+    ap.add_argument("--region", help="defaults to the region in the Runtime ARN")
     ap.add_argument("--project", default=os.environ.get("EVAL_IMAGE_BUILDER") or DEFAULT_PROJECT)
     args = ap.parse_args()
     if not args.runtime_arn:
         ap.error("--runtime-arn or EVAL_RUNTIME_ARN is required")
+    args.region = args.region or region_of(args.runtime_arn)
 
     import boto3
     clients = (eval_runtime.client(args.region), boto3.client("ecr", region_name=args.region),

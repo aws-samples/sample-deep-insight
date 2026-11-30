@@ -125,3 +125,9 @@ def test_source_zip_is_the_docker_context(tmp_path):
     zip_path = build_image.source_zip(tmp_path / "s.zip")
     names = zipfile.ZipFile(zip_path).namelist()
     assert "Dockerfile" in names and "agentcore_runtime.py" in names
+
+
+def test_region_comes_from_the_runtime_arn():
+    assert build_image.region_of("arn:aws:bedrock-agentcore:us-west-2:111122223333:runtime/rt-1") == "us-west-2"
+    with pytest.raises(SystemExit):
+        build_image.region_of("rt-1")
