@@ -4,19 +4,49 @@
 
 ### When it runs
 
-The workflow runs only for a pull request labeled `evaluation_needed`:
+The evaluation runs only for a pull request labeled `evaluation_needed`:
 
 - when the label is added to an open pull request, or
 - when a pull request is opened with the label.
 
-New commits on a labeled pull request do **not** start a run, because each
-full evaluation takes about 30 minutes. A result belongs to the commit it ran
-on: after new commits, the latest commit has no evaluation check until someone
-removes and re-adds the label. Branch pushes do not start it either. Manual
-`workflow_dispatch` is kept for re-running a check by hand. The full
-evaluation takes about 30 minutes, and the evaluation Runtime shares Fargate
-and Bedrock quotas with the Runtime that serves users, so it runs only when
-someone asks for it with the label.
+The full evaluation takes about 30 minutes, and the evaluation Runtime shares
+Fargate and Bedrock quotas with the Runtime that serves users, so it runs only
+when someone asks for it with the label. Branch pushes do not start it.
+Manual `workflow_dispatch` is kept for running it by hand.
+
+### New commits after an evaluation
+
+A check result belongs to the commit it ran on. Without extra handling, a new
+commit would show no evaluation check, while the other checks (CodeQL) still
+make the pull request show "All checks have passed". To keep that from reading
+as "evaluated", new commits on a labeled pull request do this instead of
+re-running the evaluation:
+
+1. Set the commit status `Eval harness / evaluated commit` to **pending** on
+   the new commit ("Not evaluated yet. Add the evaluation_needed label to
+   evaluate this commit."). The pull request then shows "Some checks haven't
+   completed yet" instead of green.
+2. Remove the `evaluation_needed` label. Adding it again evaluates the new
+   commit.
+
+The evaluation job sets the same status to pending when it starts, and to
+success, failure or error (cancelled) when it ends.
+
+| State of the latest commit | Pull request shows |
+|---|---|
+| Evaluated, all steps passed | green |
+| New commit, not evaluated yet | pending, label removed |
+| Evaluation running | pending |
+| Evaluation failed | red |
+
+Limits:
+
+- Pull requests from forks get a read-only token, so neither the status nor
+  the label is changed for them.
+- A pull request that was never labeled gets no evaluation status at all.
+  `main` has no required checks, so nothing blocks merging an unevaluated or
+  failed pull request. Making the status a required check is left for the
+  verdict step, because it would also block unlabeled pull requests.
 
 ### Full evaluation
 
@@ -50,13 +80,20 @@ failure; accepting a request is not a completion signal.
 Runtime integration is **deferred**. The current workflow is an evaluator
 entry-point smoke check, not a Runtime-to-Actions integration test.
 
-- The `pull_request` trigger listens for `opened` and `labeled`. The job's `if` condition runs it only when the PR has the
-  `evaluation_needed` label; for `labeled` events, only when the label just
-  added is `evaluation_needed`, so adding an unrelated label does not start
-  another run. Manual `workflow_dispatch` is also available.
-- A `concurrency` group per pull request cancels an older run when the label
-  is re-added while a run is still in progress. When the Runtime is connected, the full evaluation needs a
-  repository-wide group instead (see above).
+- The `pull_request` trigger listens for `opened`, `labeled` and
+  `synchronize`. The `evaluate` job runs for `labeled` only when the label
+  just added is `evaluation_needed` (an unrelated label starts nothing), and
+  for `opened` only when the pull request has the label. `synchronize` runs
+  only the `mark-not-evaluated` job described above. Manual
+  `workflow_dispatch` runs `evaluate`.
+- Events that start or invalidate an evaluation share one `concurrency`
+  group per pull request, so a new commit or a re-added label cancels an
+  evaluation still in progress. Other events get their own group. When the
+  Runtime is connected, the full evaluation needs a repository-wide group
+  instead (see above).
+- Write permissions are per job: `mark-not-evaluated` gets `statuses`,
+  `issues` and `pull-requests` write; `evaluate` gets `statuses` write.
+  The workflow default stays `contents: read`.
 - For a pull request from a fork, `pull_request` runs with a read-only token,
   no secrets and no OIDC credentials. The current job needs none of them.
   Before adding the AWS steps, restrict them to pull requests from this

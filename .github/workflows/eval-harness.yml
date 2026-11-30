@@ -1,35 +1,96 @@
 name: Eval harness
 
 on:
-  # Runs only for a pull request labeled `evaluation_needed`: when the label is
-  # added, or when a PR is opened with the label. New commits do not start a
-  # run; remove and re-add the label to evaluate them.
+  # Evaluation runs only for a pull request labeled `evaluation_needed`: when
+  # the label is added, or when a PR is opened with the label. New commits on a
+  # labeled PR do not re-run it; they only mark the new commit as not evaluated
+  # and remove the label, so adding the label again evaluates the new commit.
   pull_request:
-    types: [opened, labeled]
+    types: [opened, labeled, synchronize]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: eval-harness-${{ github.event.pull_request.number || github.ref }}
+  # Events that start or invalidate an evaluation share one group per PR, so a
+  # new commit cancels an evaluation of an older commit. Other events (an
+  # unrelated label, a manual run) get their own group and cancel nothing.
+  group: >-
+    eval-harness-${{
+      (github.event.action == 'opened' || github.event.action == 'synchronize' ||
+       (github.event.action == 'labeled' && github.event.label.name == 'evaluation_needed'))
+      && format('pr-{0}', github.event.pull_request.number) || github.run_id
+    }}
   cancel-in-progress: true
 
+env:
+  STATUS_CONTEXT: Eval harness / evaluated commit
+  LABEL: evaluation_needed
+
 jobs:
+  mark-not-evaluated:
+    name: Mark new commit as not evaluated
+    # New commits on a labeled PR from this repository. Fork PRs get a
+    # read-only token and cannot set statuses or labels.
+    if: >-
+      github.event.action == 'synchronize' &&
+      contains(github.event.pull_request.labels.*.name, 'evaluation_needed') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      statuses: write
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Set pending status on the new commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh api "repos/$REPO/statuses/$SHA" \
+            -f state=pending -f context="$STATUS_CONTEXT" \
+            -f description="Not evaluated yet. Add the $LABEL label to evaluate this commit."
+      - name: Remove the label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh api -X DELETE "repos/$REPO/issues/$PR/labels/$LABEL"
+
   evaluate:
     name: Sequential evaluator smoke checks
     # `labeled` fires for any label, so check that this event added ours.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.action == 'labeled' && github.event.label.name == 'evaluation_needed') ||
-      (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'evaluation_needed'))
+      (github.event.action == 'opened' && contains(github.event.pull_request.labels.*.name, 'evaluation_needed'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      # Fork PRs get a read-only token, so they skip the status updates.
+      SET_STATUS: ${{ github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository }}
     defaults:
       run:
         shell: bash
         working-directory: eval-harness
     steps:
+      - name: Set pending status
+        if: env.SET_STATUS == 'true'
+        working-directory: .
+        run: |
+          gh api "repos/$REPO/statuses/$SHA" \
+            -f state=pending -f context="$STATUS_CONTEXT" \
+            -f description="Evaluation running." -f target_url="$RUN_URL"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -38,7 +99,7 @@ jobs:
           python-version: '3.12'
       - name: Prepare evaluator logs
         run: mkdir -p results
-      # See eval-harness/CI.md for the planned push checks and full evaluation.
+      # See eval-harness/CI.md for the planned full evaluation.
       - name: Rules
         timeout-minutes: 1
         run: python graders/rules.py | tee results/rules.log
@@ -58,3 +119,17 @@ jobs:
           name: eval-evaluator-logs
           path: eval-harness/results/*.log
           if-no-files-found: error
+      - name: Set final status
+        if: always() && env.SET_STATUS == 'true'
+        working-directory: .
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          case "$JOB_STATUS" in
+            success) state=success; desc="This commit was evaluated: all steps passed." ;;
+            cancelled) state=error; desc="Evaluation was cancelled." ;;
+            *) state=failure; desc="Evaluation failed on this commit." ;;
+          esac
+          gh api "repos/$REPO/statuses/$SHA" \
+            -f state="$state" -f context="$STATUS_CONTEXT" \
+            -f description="$desc" -f target_url="$RUN_URL"
