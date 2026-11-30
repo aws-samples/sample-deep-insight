@@ -2,18 +2,21 @@
 
 ## Intended flow
 
-### Checks on every push
+### When it runs
 
-Run unit tests and the four evaluators on fixed analysis artifacts (fixtures)
-on the GitHub runner. These checks should finish within a few minutes without
-invoking the analysis Runtime.
+The workflow runs only for a pull request labeled `evaluation_needed`:
+
+- when the label is added to an open pull request,
+- when a pull request that already has the label is opened or reopened, or
+- when new commits are pushed to a pull request that has the label.
+
+Branch pushes without a labeled pull request do not start it. Manual
+`workflow_dispatch` is kept for re-running a check by hand. The full
+evaluation takes about 30 minutes, and the evaluation Runtime shares Fargate
+and Bedrock quotas with the Runtime that serves users, so it runs only when
+someone asks for it with the label.
 
 ### Full evaluation
-
-Run the full evaluation (about 30 minutes) only when an evaluation label is
-added to a PR targeting `main`, on manual dispatch, or on a daily schedule.
-The evaluation Runtime shares Fargate and Bedrock quotas with the Runtime that
-serves users.
 
 ```text
 Full evaluation triggered
@@ -45,10 +48,20 @@ failure; accepting a request is not a completion signal.
 Runtime integration is **deferred**. The current workflow is an evaluator
 entry-point smoke check, not a Runtime-to-Actions integration test.
 
-- `push` to any branch starts the workflow; tags do not. Manual
-  `workflow_dispatch` is also available. There is no additional `pull_request`
-  trigger, avoiding duplicate runs for a branch with an open PR.
-- One Ubuntu job checks out the pushed commit and sets up Python 3.12.
+- The `pull_request` trigger listens for `opened`, `reopened`, `synchronize`
+  and `labeled`. The job's `if` condition runs it only when the PR has the
+  `evaluation_needed` label; for `labeled` events, only when the label just
+  added is `evaluation_needed`, so adding an unrelated label does not start
+  another run. Manual `workflow_dispatch` is also available.
+- A `concurrency` group per pull request cancels an older run when a newer
+  commit arrives. When the Runtime is connected, the full evaluation needs a
+  repository-wide group instead (see above).
+- For a pull request from a fork, `pull_request` runs with a read-only token,
+  no secrets and no OIDC credentials. The current job needs none of them.
+  Before adding the AWS steps, restrict them to pull requests from this
+  repository.
+- One Ubuntu job checks out the pull request's merge commit (or the selected
+  ref for a manual run) and sets up Python 3.12.
 - Four ordinary steps run the checked-out scripts on the GitHub runner:
 
 | Order | Actions step | Command | Log |
@@ -95,12 +108,12 @@ using it as the upstream stage here. The existing invocation-only OIDC role
 will also need appropriately scoped permissions for any chosen S3 feedback,
 upload and download operations. Those changes are deferred with the connection.
 
-A code push updates the scripts checked out by Actions. It does **not** rebuild
-or redeploy an AgentCore Runtime image. If analysis code changes are to be
+New commits on the pull request update the scripts checked out by Actions.
+They do **not** rebuild or redeploy an AgentCore Runtime image. If analysis code changes are to be
 measured, deploy the matching evaluation image before invoking it and record
 its revision separately from the Actions checkout revision.
 
 ## References
 
 - [GitHub Actions workflow syntax: steps and job dependencies](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax)
-- [Events that trigger workflows: push](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#push)
+- [Events that trigger workflows: pull_request](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)

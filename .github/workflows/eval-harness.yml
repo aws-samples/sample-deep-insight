@@ -1,17 +1,27 @@
 name: Eval harness
 
 on:
-  push:
-    branches:
-      - '**'
+  # Runs only for a pull request labeled `evaluation_needed`: when the label is
+  # added, or when a labeled PR is opened, reopened or gets new commits.
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: eval-harness-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   evaluate:
     name: Sequential evaluator smoke checks
+    # `labeled` fires for any label, so check that this event added ours.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'evaluation_needed') ||
+      (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'evaluation_needed'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
