@@ -6,11 +6,13 @@
 
 The workflow runs only for a pull request labeled `evaluation_needed`:
 
-- when the label is added to an open pull request,
-- when a pull request that already has the label is opened or reopened, or
-- when new commits are pushed to a pull request that has the label.
+- when the label is added to an open pull request, or
+- when a pull request is opened with the label.
 
-Branch pushes without a labeled pull request do not start it. Manual
+New commits on a labeled pull request do **not** start a run, because each
+full evaluation takes about 30 minutes. A result belongs to the commit it ran
+on: after new commits, the latest commit has no evaluation check until someone
+removes and re-adds the label. Branch pushes do not start it either. Manual
 `workflow_dispatch` is kept for re-running a check by hand. The full
 evaluation takes about 30 minutes, and the evaluation Runtime shares Fargate
 and Bedrock quotas with the Runtime that serves users, so it runs only when
@@ -48,13 +50,12 @@ failure; accepting a request is not a completion signal.
 Runtime integration is **deferred**. The current workflow is an evaluator
 entry-point smoke check, not a Runtime-to-Actions integration test.
 
-- The `pull_request` trigger listens for `opened`, `reopened`, `synchronize`
-  and `labeled`. The job's `if` condition runs it only when the PR has the
+- The `pull_request` trigger listens for `opened` and `labeled`. The job's `if` condition runs it only when the PR has the
   `evaluation_needed` label; for `labeled` events, only when the label just
   added is `evaluation_needed`, so adding an unrelated label does not start
   another run. Manual `workflow_dispatch` is also available.
-- A `concurrency` group per pull request cancels an older run when a newer
-  commit arrives. When the Runtime is connected, the full evaluation needs a
+- A `concurrency` group per pull request cancels an older run when the label
+  is re-added while a run is still in progress. When the Runtime is connected, the full evaluation needs a
   repository-wide group instead (see above).
 - For a pull request from a fork, `pull_request` runs with a read-only token,
   no secrets and no OIDC credentials. The current job needs none of them.

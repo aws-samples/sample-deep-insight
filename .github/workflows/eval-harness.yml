@@ -2,9 +2,10 @@ name: Eval harness
 
 on:
   # Runs only for a pull request labeled `evaluation_needed`: when the label is
-  # added, or when a labeled PR is opened, reopened or gets new commits.
+  # added, or when a PR is opened with the label. New commits do not start a
+  # run; remove and re-add the label to evaluate them.
   pull_request:
-    types: [opened, reopened, synchronize, labeled]
+    types: [opened, labeled]
   workflow_dispatch:
 
 permissions:
