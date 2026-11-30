@@ -10,8 +10,12 @@ better":
 2. **What got better or worse, and by how much?** → before/after table
 
 This version grades with rules only: no model calls, so grading is free.
-Checks that need a reader (an answer-key fact check, an LLM judge, a
-pairwise judge) come in follow-up PRs.
+The [Eval harness GitHub Actions workflow](CI.md) runs on branch pushes and
+executes Rules → Factcheck → LLM Judge → Pairwise as four sequential steps on
+the GitHub runner. Each currently prints Hello World. The planned push checks
+will run unit tests and evaluate fixed artifacts. A separate full evaluation
+will invoke the analysis Runtime, wait for successful completion, and download
+its artifacts for the evaluators. The current smoke checks do not call AWS.
 
 ## What it is
 

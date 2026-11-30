@@ -9,8 +9,12 @@ Deep Insight의 자동 채점표입니다. 코드, 프롬프트, 모델을 바�
 2. **무엇이 얼마나 좋아지거나 나빠졌는가?** → 변경 전후 비교표
 
 이 버전은 규칙으로만 채점합니다. 모델 호출이 없으므로 채점 비용도 없습니다.
-읽는 주체가 필요한 검사(정답 키 fact check, LLM judge, pairwise judge)는 이어지는
-PR에서 추가합니다.
+[Eval harness GitHub Actions](CI.md)는 브랜치 push 시 GitHub runner에서
+규칙 검사 → Factcheck → LLM Judge → Pairwise를 별도 step으로 순차 실행합니다.
+현재는 각 파일이 Hello World를 출력하는 진입점 확인 단계입니다.
+이후에는 모든 push에서 단위 테스트와 고정된 산출물 평가를 실행합니다.
+별도의 전체 평가에서는 평가용 Runtime의 분석이 성공적으로 완료된 뒤
+산출물을 내려받아 네 평가기를 실행합니다. 현재 워크플로는 AWS를 호출하지 않습니다.
 
 ## 구성
 
