@@ -53,16 +53,50 @@ Limits:
 ```text
 evaluation_needed label (or manual run)
   → analysis job  (environment eval-harness, OIDC, about 15 to 30 minutes)
-       build_image.py: build the checkout's managed-agentcore/ as eval-<commit>
-         (skipped if that tag exists) and pin the evaluation Runtime to it
-       run_eval.py --no-grade: upload the scenario data if it changed,
-       invoke the evaluation Runtime once, answer plan reviews,
-       wait for workflow_complete, download the session, check job_status.json
-       → upload the run folder as the `eval-run` artifact
+       build_image.py twice, on the one evaluation Runtime:
+         baseline  = HEAD^1 (base side of the PR merge commit) → endpoint `baseline`
+         candidate = HEAD   (the PR merge commit)              → endpoint `candidate`
+         each: eval-<commit> image (skipped if the tag exists), endpoint pinned
+         to a Runtime version running that digest (unchanged if it already is)
+       run_eval.py --no-grade on both endpoints at the same time, same scenario
+         and data: invoke, answer plan reviews, wait for workflow_complete,
+         download the session, check job_status.json
+       → `eval-run` artifact (ci/baseline/<run>, ci/candidate/<run>, logs)
+       → job outputs baseline_s3 / candidate_s3 (S3 session URIs)
   → grade job     (needs: analysis, no AWS access)
-       download `eval-run` → Rules (grade.py) → Factcheck → LLM Judge → Pairwise
-       → job summary, `eval-scores` artifact, final commit status
+       Rules on the candidate (decides) and on the baseline (comparison)
+       → Factcheck (candidate) → LLM Judge and Pairwise (both sides)
+       → job summary with both columns, `eval-scores` artifact, commit status
 ```
+
+### Baseline and candidate on one Runtime
+
+An AgentCore Runtime keeps numbered versions, and each endpoint serves one
+version (`DEFAULT` follows the latest). So the single evaluation Runtime gets
+two more endpoints, `baseline` and `candidate`, each pinned to a version that
+runs its image, and the two analyses are separate sessions on those endpoints.
+Both use the same scenario, the same uploaded data and the same Runtime
+settings (models, environment variables), so the only difference is the
+code.
+
+- **Baseline** for a pull request is `HEAD^1` of its merge commit, the base
+  branch as it was merged against, so the comparison shows only the pull
+  request's change. A manual run uses `baseline_ref` (default `main`). The
+  production image (`latest`) is not the baseline: it can lag behind the base
+  branch and would mix in unrelated changes.
+- **Reuse:** an endpoint that already serves the wanted digest with the current
+  settings is left alone, so an unchanged base branch costs no build and no new
+  version (about 3 seconds). A version is created only when the image or the
+  settings differ.
+- **Both must complete.** Pairwise and LLM Judge need both outputs, so
+  `analysis` fails if either side does not complete. Rules on the baseline does
+  not gate: a failing base branch is shown in the summary, not blamed on the
+  pull request.
+- **Cost:** two sessions per evaluation, about twice the model and Fargate cost
+  of one. Reusing a baseline session for an unchanged base commit and scenario
+  would halve it; not done yet.
+- `DEFAULT` ends up on whichever version was created last. CI does not use it;
+  check `eval_runtime.py status` before using the evaluation Runtime by hand.
 
 The two jobs run on separate runners. `needs: analysis` starts `grade` only
 after `analysis` succeeded, and the run folder travels between them as an
@@ -93,18 +127,21 @@ carrying a session ID **and** the session's `output/job_status.json` says
   `analysis` runs for `labeled` (our label only), `opened` with the label, and
   manual `workflow_dispatch`; pull requests from forks never reach it.
 - **Manual run inputs:** `scenario` (empty means the `EVAL_SCENARIO`
-  variable), `session_id` (download and grade an existing session without a
-  new analysis or build) and `build_image` (default true; false evaluates the
-  image the Runtime already has).
-- **`build_image.py`**: tag `eval-<first 12 characters of the checkout
-  commit>` (for a pull request, its merge commit) in the repository the
+  variable), `baseline_ref` (default `main`), `baseline_session_id` and
+  `candidate_session_id` (re-download and grade two existing sessions without
+  a build or analysis; both or neither) and `build_image` (default true; false
+  uses the endpoints as they are).
+- **`build_image.py --rev <git revision> --endpoint <name>`**: tag
+  `eval-<first 12 characters of the commit>` in the repository the
   evaluation Runtime pulls from. If ECR has the tag, no build. Otherwise
   `git archive` of `managed-agentcore/` goes to
   `s3://<Runtime bucket>/eval-harness/image-sources/<tag>.zip` and the
   `deep-insight-eval-image-builder` CodeBuild project builds and pushes it
-  (about 1.5 minutes). The evaluation Runtime is then updated to the image
-  pinned by digest, unless it already runs that digest. It refuses the users'
-  Runtime.
+  (about 1.5 minutes). The endpoint is then pointed at a version running the
+  image pinned by digest, as described above. It refuses the users' Runtime.
+- **`run_eval.py --qualifier <endpoint>`** invokes that endpoint and records
+  the endpoint's own version, image and models in `config.json` (not the
+  Runtime's latest), and the session's S3 URI in `run.json`.
 - **`run_eval.py`**
   - `--no-grade`: run and download only. The exit status is 0 only if every
     run completed (see above) and downloaded at least one file.
