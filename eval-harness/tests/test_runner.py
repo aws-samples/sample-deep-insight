@@ -25,6 +25,7 @@ class FakeAgentCore:
         self.payload = None
 
     def invoke_agent_runtime(self, **kw):
+        self.kw = kw
         self.payload = json.loads(kw["payload"])
         lines = [sse(e) for e in self.events] + [b""]
         return {"response": types.SimpleNamespace(iter_lines=lambda chunk_size=1: iter(lines))}
@@ -77,7 +78,7 @@ def events(n_reviews, session_id="sess-1"):
 
 
 def run(tmp_path, scenario_name, n_reviews, reported_session="sess-1", fallback=False,
-        job_status="Success", no_grade=False, session_id=None):
+        job_status="Success", no_grade=False, session_id=None, qualifier="DEFAULT"):
     session = make_run.make_clean_run(tmp_path / "session")
     if job_status is not None:  # the runtime writes it before releasing workflow_complete
         (session / "output").mkdir(exist_ok=True)
@@ -85,7 +86,7 @@ def run(tmp_path, scenario_name, n_reviews, reported_session="sess-1", fallback=
     s3 = FakeS3(session, "sess-1")
     agentcore = FakeAgentCore(events(n_reviews, reported_session))
     args = types.SimpleNamespace(tag="t", runtime_arn="arn:x", bucket="bucket-x", timeout=60, allow_session_fallback=fallback,
-                                 no_grade=no_grade, session_id=session_id)
+                                 no_grade=no_grade, session_id=session_id, qualifier=qualifier)
     run_dir = tmp_path / "eval_results" / "t" / "r1"
     scenario = load_scenario(scenario_name)
     if not session_id:
@@ -148,6 +149,12 @@ def test_no_grade_downloads_but_does_not_grade(tmp_path):
     assert meta["status"] == "completed" and meta["job_status"] == "Success" and meta["artifact_files"] > 0
     assert json.loads((run_dir / "run.json").read_text())["status"] == "completed"
     assert (run_dir / "artifacts" / "citations.json").is_file()
+
+
+def test_invokes_the_given_endpoint_and_records_the_session_uri(tmp_path):
+    meta, _, _, agentcore, _ = run(tmp_path, "jungle_market_simple", n_reviews=1, no_grade=True, qualifier="baseline")
+    assert agentcore.kw["qualifier"] == "baseline"
+    assert meta["session_s3_uri"] == f"s3://bucket-x/{run_eval.SESSIONS_PREFIX}sess-1/"
 
 
 def test_session_id_downloads_without_invoking(tmp_path):

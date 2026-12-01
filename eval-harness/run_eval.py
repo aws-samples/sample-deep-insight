@@ -87,16 +87,23 @@ def upload_feedback(s3, event, approved, feedback, fallback_bucket):
     return f"s3://{bucket}/{key}"
 
 
-def runtime_config(region, runtime_arn):
-    """The deployed runtime's version and model env, which decide what is being measured."""
+def runtime_config(region, runtime_arn, qualifier="DEFAULT"):
+    """Version, image and model env behind the endpoint being invoked, which decide what is being measured.
+
+    An endpoint other than DEFAULT can point at an older version (eval-harness
+    runs a baseline and a candidate endpoint on one runtime), so the version
+    comes from the endpoint, not from the runtime's latest configuration.
+    """
     runtime_id = runtime_arn.rsplit("/", 1)[-1]
     try:
         ctl = boto3.client("bedrock-agentcore-control", region_name=region)
-        r = ctl.get_agent_runtime(agentRuntimeId=runtime_id)
+        version = ctl.get_agent_runtime_endpoint(agentRuntimeId=runtime_id, endpointName=qualifier).get("liveVersion")
+        r = ctl.get_agent_runtime(agentRuntimeId=runtime_id, **({"agentRuntimeVersion": version} if version else {}))
     except Exception as e:
-        return {"error": f"get_agent_runtime failed: {e}"}
+        return {"error": f"runtime config for endpoint {qualifier} failed: {e}"}
     env = r.get("environmentVariables", {}) or {}
     return {
+        "qualifier": qualifier,
         "runtime_version": r.get("agentRuntimeVersion"),
         "runtime_image": ((r.get("agentRuntimeArtifact") or {}).get("containerConfiguration") or {}).get("containerUri"),
         "runtime_updated_at": str(r.get("lastUpdatedAt")),
@@ -224,7 +231,8 @@ def run_once(args, scenario_name, scenario, run_dir, clients):
 def _invoke(args, scenario, payload, run_dir, clients, meta, feedback_queue, usage, agent_first, agent_last, calls, start):
     agentcore, s3 = clients
     try:
-        resp = agentcore.invoke_agent_runtime(agentRuntimeArn=args.runtime_arn, qualifier="DEFAULT", payload=json.dumps(payload))
+        resp = agentcore.invoke_agent_runtime(agentRuntimeArn=args.runtime_arn, qualifier=getattr(args, "qualifier", "DEFAULT"),
+                                              payload=json.dumps(payload))
         with open(run_dir / "events.jsonl", "w", encoding="utf-8") as events:
             for line in resp["response"].iter_lines(chunk_size=1):
                 ev = parse_sse(line)
@@ -291,6 +299,8 @@ def _finish(args, scenario, run_dir, s3, meta, usage, agent_first, agent_last, c
     except Exception as e:
         meta["artifact_error"] = f"{type(e).__name__}: {e}"
 
+    if sid:
+        meta["session_s3_uri"] = f"s3://{args.bucket}/{SESSIONS_PREFIX}{sid}/"
     # workflow_complete alone is not proof: the runtime's job_status.json must say Success.
     if sid:
         meta["job_status"] = job_status(run_dir)
@@ -332,6 +342,8 @@ def main():
                     help="if the runtime reports no session_id, grade the newest S3 session (only for a bucket nobody else uses)")
     ap.add_argument("--no-grade", action="store_true",
                     help="run and download only; exit status says whether every run completed (CI grades in a later job)")
+    ap.add_argument("--qualifier", default="DEFAULT",
+                    help="runtime endpoint to invoke (eval-harness CI uses `baseline` and `candidate`)")
     ap.add_argument("--session-id",
                     help="don't invoke the runtime: download this finished session (one scenario, one repeat)")
     args = ap.parse_args()
@@ -347,12 +359,12 @@ def main():
                  "(`eval_runtime.py create`). Pass --allow-users-runtime to run here anyway.")
 
     cfg = {**git_info(), **ci_info(), "runtime_arn": args.runtime_arn, "region": args.region,
-           **runtime_config(args.region, args.runtime_arn)}
+           **runtime_config(args.region, args.runtime_arn, args.qualifier)}
     if not args.bucket:
         args.bucket = _runtime_bucket(args.region, args.runtime_arn)
     if not args.bucket:
         ap.error("--bucket could not be determined; pass it explicitly")
-    log(f"runtime v{cfg.get('runtime_version')} · git {cfg['git_sha'][:7]}{' (dirty)' if cfg['git_dirty'] else ''} · bucket {args.bucket}")
+    log(f"runtime v{cfg.get('runtime_version')} ({args.qualifier}) · git {cfg['git_sha'][:7]}{' (dirty)' if cfg['git_dirty'] else ''} · bucket {args.bucket}")
     for k, v in cfg.get("models", {}).items():
         log(f"  {k} = {v}")
 

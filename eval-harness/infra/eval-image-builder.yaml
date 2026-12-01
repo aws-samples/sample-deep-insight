@@ -133,6 +133,15 @@ Resources:
             Effect: Allow
             Action: bedrock-agentcore:UpdateAgentRuntime
             Resource: !Ref EvalRuntimeArn
+          - Sid: PointBaselineAndCandidateEndpoints
+            Effect: Allow
+            Action:
+              - bedrock-agentcore:CreateAgentRuntimeEndpoint
+              - bedrock-agentcore:UpdateAgentRuntimeEndpoint
+              - bedrock-agentcore:GetAgentRuntimeEndpoint
+            Resource:
+              - !Ref EvalRuntimeArn
+              - !Sub ${EvalRuntimeArn}/runtime-endpoint/*
           - Sid: FindEvalRuntime
             Effect: Allow
             Action: bedrock-agentcore:ListAgentRuntimes

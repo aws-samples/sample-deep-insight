@@ -70,8 +70,10 @@ Resources:
                   - !Sub ${EvalRuntimeArn}/runtime-endpoint/*
               - Sid: ReadEvalRuntimeConfig
                 Effect: Allow
-                Action: bedrock-agentcore:GetAgentRuntime
-                Resource: !Ref EvalRuntimeArn
+                Action: [bedrock-agentcore:GetAgentRuntime, bedrock-agentcore:GetAgentRuntimeEndpoint]
+                Resource:
+                  - !Ref EvalRuntimeArn
+                  - !Sub ${EvalRuntimeArn}/runtime-endpoint/*
               - Sid: ScenarioDataAndPlanFeedback
                 Effect: Allow
                 Action: [s3:PutObject, s3:GetObject]
