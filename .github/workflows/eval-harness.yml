@@ -74,8 +74,10 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: gh api -X DELETE "repos/$REPO/issues/$PR/labels/$LABEL"
 
-  analysis:
-    name: Build image and run analysis on the evaluation Runtime
+  # Marks the commit before the analysis waits for the Runtime lock, so a request
+  # that is cancelled while queued still leaves a trace (see `cancelled`).
+  queued:
+    name: Queue for the evaluation Runtime
     # `labeled` fires for any label, so check that this event added ours.
     # Fork PRs cannot get OIDC credentials, so only this repository's PRs run.
     if: >-
@@ -84,9 +86,30 @@ jobs:
         (github.event.action == 'labeled' && github.event.label.name == 'evaluation_needed') ||
         (github.event.action == 'opened' && contains(github.event.pull_request.labels.*.name, 'evaluation_needed'))))
     runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      statuses: write
+    steps:
+      - name: Set queued status
+        # A re-grade of an existing session does not evaluate this commit.
+        if: inputs.session_id == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api "repos/$REPO/statuses/$SHA" \
+            -f state=pending -f context="$STATUS_CONTEXT" \
+            -f description="Queued for the evaluation Runtime." -f target_url="$RUN_URL"
+
+  analysis:
+    name: Build image and run analysis on the evaluation Runtime
+    needs: queued
+    runs-on: ubuntu-latest
     # jungle_market takes about 25 minutes, jungle_market_simple about 13.
     timeout-minutes: 60
-    # Approval, allowed refs and the AWS role/Runtime variables live here.
+    # Approval, allowed refs, and the AWS role/Runtime ARNs (secrets) live here.
     environment: eval-harness
     # One evaluation Runtime: image update plus analysis, one PR at a time, so a
     # PR never runs on another PR's image.
@@ -105,7 +128,9 @@ jobs:
       SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       AWS_REGION: ${{ vars.EVAL_REGION || 'us-west-2' }}
-      EVAL_RUNTIME_ARN: ${{ vars.EVAL_RUNTIME_ARN }}
+      # Secrets, so the ARNs (which contain the AWS account ID) print as *** in
+      # this public repository's logs.
+      EVAL_RUNTIME_ARN: ${{ secrets.EVAL_RUNTIME_ARN }}
       SCENARIO: ${{ inputs.scenario || vars.EVAL_SCENARIO || 'jungle_market_simple' }}
       SESSION_ID: ${{ inputs.session_id }}
       # Labeled PRs always build; a manual run can skip it to evaluate the current image.
@@ -116,6 +141,7 @@ jobs:
         working-directory: eval-harness
     steps:
       - name: Set pending status
+        if: env.SESSION_ID == ''
         working-directory: .
         run: |
           gh api "repos/$REPO/statuses/$SHA" \
@@ -133,10 +159,18 @@ jobs:
         run: python -m pip install -r requirements.txt
       - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
-          role-to-assume: ${{ vars.EVAL_AWS_ROLE_ARN }}
+          role-to-assume: ${{ secrets.EVAL_AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: eval-harness-${{ github.run_id }}
           role-duration-seconds: 7200
+          mask-aws-account-id: true
+      # The account ID also appears in the bucket name, image URIs and ARNs that
+      # run_eval.py prints; mask it for every later step of this job.
+      - name: Mask the AWS account ID
+        run: |
+          account=$(aws sts get-caller-identity --query Account --output text)
+          echo "::add-mask::$account"
+          echo "ACCOUNT_ID=$account" >> "$GITHUB_ENV"
       # The checkout is the PR's merge commit (or the dispatched ref). Its
       # managed-agentcore/ becomes eval-<commit>, built by the eval-only
       # CodeBuild project (never `latest`), and the evaluation Runtime is
@@ -153,6 +187,11 @@ jobs:
           args=(--scenario "$SCENARIO" --tag ci --no-grade --timeout 3000)
           if [ -n "$SESSION_ID" ]; then args+=(--session-id "$SESSION_ID"); fi
           python run_eval.py "${args[@]}"
+      # Artifacts are public too: replace the account ID in the run folder's text
+      # files (config.json, run.json, events.jsonl, ...) before uploading.
+      - name: Remove the AWS account ID from the run folder
+        if: always() && env.ACCOUNT_ID != ''
+        run: python ci_scrub.py eval_results/ci --account "$ACCOUNT_ID"
       - name: Upload the run folder
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -162,7 +201,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Set failure status
-        if: failure() || cancelled()
+        if: (failure() || cancelled()) && env.SESSION_ID == ''
         working-directory: .
         env:
           JOB_STATUS: ${{ job.status }}
@@ -242,7 +281,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Set final status
-        if: always()
+        # A re-grade of an existing session does not evaluate this commit.
+        if: always() && inputs.session_id == ''
         working-directory: .
         env:
           JOB_STATUS: ${{ job.status }}
@@ -255,3 +295,42 @@ jobs:
           gh api "repos/$REPO/statuses/$SHA" \
             -f state="$state" -f context="$STATUS_CONTEXT" \
             -f description="$desc" -f target_url="$RUN_URL"
+
+  # GitHub keeps one pending job per concurrency group, so a third request
+  # cancels the one that is waiting before it runs any step. Without this job
+  # that leaves only the label and the "Queued" status. Also covers a
+  # cancellation while running.
+  cancelled:
+    name: Report a cancelled evaluation
+    needs: [queued, analysis, grade]
+    if: >-
+      always() && needs.queued.result == 'success' && inputs.session_id == '' &&
+      (needs.analysis.result == 'cancelled' || needs.grade.result == 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      statuses: write
+      issues: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PR: ${{ github.event.pull_request.number }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Set error status
+        run: |
+          gh api "repos/$REPO/statuses/$SHA" \
+            -f state=error -f context="$STATUS_CONTEXT" \
+            -f description="Cancelled before it finished (e.g. replaced in the queue). Add the $LABEL label to run it again." \
+            -f target_url="$RUN_URL"
+      # Only while the PR still points at this commit: after a new commit the
+      # label belongs to the newer request (mark-not-evaluated handles that).
+      - name: Remove the label so it can be added again
+        if: github.event_name == 'pull_request'
+        run: |
+          head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          if [ "$head" = "$SHA" ]; then
+            gh api -X DELETE "repos/$REPO/issues/$PR/labels/$LABEL" || echo "label already removed"
+          fi

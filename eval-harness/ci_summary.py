@@ -27,7 +27,7 @@ def main(run_dir):
         ("Run status", run.get("status")),
         ("job_status.json", run.get("job_status")),
         ("Session", run.get("session_id")),
-        ("Duration", f"{run['duration_s'] / 60:.1f} min" if run.get("duration_s") else None),
+        ("Duration", f"{run['duration_s'] / 60:.1f} min" if run.get("duration_s") is not None else "re-download"),
         ("Artifact files", run.get("artifact_files")),
         ("Runtime", f"v{cfg.get('runtime_version')}" if cfg.get("runtime_version") else None),
         ("Runtime image", f"`...{image[-24:]}`" if image else None),

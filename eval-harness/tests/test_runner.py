@@ -157,6 +157,28 @@ def test_session_id_downloads_without_invoking(tmp_path):
     assert scores["core_pass"], scores["core_fail_reasons"]
 
 
+def test_regrade_records_no_duration_or_usage(tmp_path):
+    meta, _, _, _, run_dir = run(tmp_path, "jungle_market_simple", n_reviews=1, session_id="sess-1", no_grade=True)
+    assert meta["duration_s"] is None and not (run_dir / "usage.json").exists()
+
+
+def test_failed_download_is_not_reported_as_missing_job_status(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_eval, "download_session", lambda *a: (_ for _ in ()).throw(OSError("AccessDenied")))
+    meta, *_ = run(tmp_path, "jungle_market_simple", n_reviews=1, no_grade=True)
+    assert meta["status"] == "download_failed" and "AccessDenied" in meta["artifact_error"]
+
+
+def test_scenario_without_data_fails_before_invoking(tmp_path):
+    session = make_run.make_clean_run(tmp_path / "session")
+    agentcore = FakeAgentCore(events(1))
+    args = types.SimpleNamespace(tag="t", runtime_arn="arn:x", bucket="bucket-x", timeout=60, allow_session_fallback=False,
+                                 no_grade=True, session_id=None)
+    scenario = load_scenario("jungle_market_simple")  # no data_directory: upload_data was not called
+    with pytest.raises(SystemExit, match="no data_directory"):
+        run_eval.run_once(args, "jungle_market_simple", scenario, tmp_path / "r", (agentcore, FakeS3(session, "sess-1")))
+    assert agentcore.payload is None
+
+
 def test_unchanged_data_is_not_uploaded_again(tmp_path):
     s3 = FakeS3(tmp_path, "sess-1")
     files = load_scenario("jungle_market_simple")["upload"]
