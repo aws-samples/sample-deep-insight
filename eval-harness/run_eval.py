@@ -212,9 +212,13 @@ def run_once(args, scenario_name, scenario, run_dir, clients):
     start = time.monotonic()
     started_at = datetime.now(timezone.utc)
     meta["started_at"] = started_at.isoformat()
+    regrade = bool(getattr(args, "session_id", None))
+    if not regrade and not scenario.get("data_directory"):
+        # A scenario without `upload` has no S3 data for the runtime; fail before invoking it.
+        raise SystemExit(f"scenario {scenario_name!r} has no data_directory (no `upload` files in scenarios.yaml)")
     payload = {"prompt": scenario["query"].strip(), "data_directory": scenario.get("data_directory")}
 
-    if getattr(args, "session_id", None):
+    if regrade:
         # Re-download a finished session; job_status.json below decides whether it completed.
         meta.update(status="completed", session_id=args.session_id, session_id_source="given")
     else:
@@ -278,7 +282,9 @@ def _invoke(args, scenario, payload, run_dir, clients, meta, feedback_queue, usa
 
 
 def _finish(args, scenario, run_dir, s3, meta, usage, agent_first, agent_last, calls, start, started_at):
-    meta["duration_s"] = round(time.monotonic() - start, 1)
+    regrade = bool(getattr(args, "session_id", None))
+    # A re-download did not run the analysis: its duration and token usage are unknown, not zero.
+    meta["duration_s"] = None if regrade else round(time.monotonic() - start, 1)
     meta["agent_calls"] = dict(sorted(calls.items()))
     # first-to-last event per agent; an agent called several times spans the gaps too
     meta["agent_span_s"] = {a: round(agent_last[a] - agent_first[a], 1) for a in sorted(agent_first)}
@@ -300,14 +306,18 @@ def _finish(args, scenario, run_dir, s3, meta, usage, agent_first, agent_last, c
         meta["artifact_error"] = f"{type(e).__name__}: {e}"
 
     if sid:
-        meta["session_s3_uri"] = f"s3://{args.bucket}/{SESSIONS_PREFIX}{sid}/"
+        meta["session_s3_key"] = f"{SESSIONS_PREFIX}{sid}/"
+        meta["session_s3_uri"] = f"s3://{args.bucket}/{meta['session_s3_key']}"
     # workflow_complete alone is not proof: the runtime's job_status.json must say Success.
     if sid:
         meta["job_status"] = job_status(run_dir)
-        if meta["status"] == "completed" and meta["job_status"] != "Success":
+        if meta["status"] == "completed" and meta.get("artifact_error"):
+            meta["status"] = "download_failed"  # don't report a failed download as a missing job_status
+        elif meta["status"] == "completed" and meta["job_status"] != "Success":
             meta["status"] = f"job_status_{(meta['job_status'] or 'missing').lower()}"
 
-    (run_dir / "usage.json").write_text(json.dumps({"by_agent": dict(usage)}, indent=2, ensure_ascii=False), encoding="utf-8")
+    if not regrade:
+        (run_dir / "usage.json").write_text(json.dumps({"by_agent": dict(usage)}, indent=2, ensure_ascii=False), encoding="utf-8")
     (run_dir / "run.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
@@ -386,14 +396,16 @@ def main():
             if s is None:  # --no-grade
                 ok = meta["status"] == "completed" and meta.get("artifact_files", 0) > 0
                 failures += not ok
-                log(f"  {meta['status']} in {meta['duration_s']:.0f}s · session {meta.get('session_id')} · "
+                took = f"{meta['duration_s']:.0f}s" if meta.get("duration_s") is not None else "(re-download)"
+                log(f"  {meta['status']} in {took} · session {meta.get('session_id')} · "
                     f"job_status {meta.get('job_status')} · {meta.get('artifact_files', 0)} files"
                     + (f" · {meta['error']}" if meta.get("error") else "")
                     + (f" · {meta['artifact_error']}" if meta.get("artifact_error") else ""))
                 continue
             failures += not s["core_pass"]
             cost = f"${s['cost_usd']:.2f}" + ("" if s.get("cost_complete") else "+?") if "cost_usd" in s else "n/a"
-            log(f"  {meta['status']} in {meta['duration_s']:.0f}s · {cost} · core_pass={s['core_pass']}"
+            took = f"{meta['duration_s']:.0f}s" if meta.get("duration_s") is not None else "(re-download)"
+            log(f"  {meta['status']} in {took} · {cost} · core_pass={s['core_pass']}"
                 + (f" ({', '.join(s['core_fail_reasons'])})" if s["core_fail_reasons"] else "")
                 + (f" · {meta['error']}" if meta.get("error") else "")
                 + (f" · ⚠ {meta['warning']}" if meta.get("warning") else ""))

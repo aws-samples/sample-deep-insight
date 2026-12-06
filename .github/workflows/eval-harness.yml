@@ -82,8 +82,10 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: gh api -X DELETE "repos/$REPO/issues/$PR/labels/$LABEL"
 
-  analysis:
-    name: Build images and run baseline and candidate on the evaluation Runtime
+  # Marks the commit before the analysis waits for the Runtime lock, so a request
+  # that is cancelled while queued still leaves a trace (see `cancelled`).
+  queued:
+    name: Queue for the evaluation Runtime
     # `labeled` fires for any label, so check that this event added ours.
     # Fork PRs cannot get OIDC credentials, so only this repository's PRs run.
     if: >-
@@ -92,9 +94,30 @@ jobs:
         (github.event.action == 'labeled' && github.event.label.name == 'evaluation_needed') ||
         (github.event.action == 'opened' && contains(github.event.pull_request.labels.*.name, 'evaluation_needed'))))
     runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      statuses: write
+    steps:
+      - name: Set queued status
+        # A re-grade of an existing session does not evaluate this commit.
+        if: inputs.candidate_session_id == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api "repos/$REPO/statuses/$SHA" \
+            -f state=pending -f context="$STATUS_CONTEXT" \
+            -f description="Queued for the evaluation Runtime." -f target_url="$RUN_URL"
+
+  analysis:
+    name: Build images and run baseline and candidate on the evaluation Runtime
+    needs: queued
+    runs-on: ubuntu-latest
     # jungle_market takes about 25 minutes, jungle_market_simple about 13.
     timeout-minutes: 60
-    # Approval, allowed refs and the AWS role/Runtime variables live here.
+    # Approval, allowed refs, and the AWS role/Runtime ARNs (secrets) live here.
     environment: eval-harness
     # One evaluation Runtime: image updates plus both analyses, one PR at a time,
     # so a PR never runs on another PR's images.
@@ -107,8 +130,10 @@ jobs:
       statuses: write
     outputs:
       scenario: ${{ steps.analysis.outputs.scenario }}
-      baseline_s3: ${{ steps.analysis.outputs.baseline_s3 }}
-      candidate_s3: ${{ steps.analysis.outputs.candidate_s3 }}
+      # S3 keys without the bucket: the bucket name contains the (masked) account
+      # ID, and GitHub does not pass job outputs that contain a masked value.
+      baseline_s3_key: ${{ steps.analysis.outputs.baseline_s3_key }}
+      candidate_s3_key: ${{ steps.analysis.outputs.candidate_s3_key }}
       baseline_commit: ${{ steps.baseline_image.outputs.commit }}
       candidate_commit: ${{ steps.candidate_image.outputs.commit }}
     env:
@@ -117,7 +142,9 @@ jobs:
       SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       AWS_REGION: ${{ vars.EVAL_REGION || 'us-west-2' }}
-      EVAL_RUNTIME_ARN: ${{ vars.EVAL_RUNTIME_ARN }}
+      # Secrets, so the ARNs (which contain the AWS account ID) print as *** in
+      # this public repository's logs.
+      EVAL_RUNTIME_ARN: ${{ secrets.EVAL_RUNTIME_ARN }}
       SCENARIO: ${{ inputs.scenario || vars.EVAL_SCENARIO || 'jungle_market_simple' }}
       BASELINE_SESSION_ID: ${{ inputs.baseline_session_id }}
       CANDIDATE_SESSION_ID: ${{ inputs.candidate_session_id }}
@@ -130,6 +157,7 @@ jobs:
         working-directory: eval-harness
     steps:
       - name: Set pending status
+        if: env.CANDIDATE_SESSION_ID == ''
         working-directory: .
         run: |
           gh api "repos/$REPO/statuses/$SHA" \
@@ -162,10 +190,18 @@ jobs:
         run: python -m pip install -r requirements.txt
       - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
-          role-to-assume: ${{ vars.EVAL_AWS_ROLE_ARN }}
+          role-to-assume: ${{ secrets.EVAL_AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: eval-harness-${{ github.run_id }}
           role-duration-seconds: 7200
+          mask-aws-account-id: true
+      # The account ID also appears in the bucket name, image URIs and ARNs that
+      # run_eval.py prints; mask it for every later step of this job.
+      - name: Mask the AWS account ID
+        run: |
+          account=$(aws sts get-caller-identity --query Account --output text)
+          echo "::add-mask::$account"
+          echo "ACCOUNT_ID=$account" >> "$GITHUB_ENV"
       # One evaluation Runtime, two endpoints. Each side's managed-agentcore/
       # becomes eval-<commit> (eval-only CodeBuild project, never `latest`) and
       # its endpoint is pinned to a Runtime version running that digest. An
@@ -200,12 +236,17 @@ jobs:
             echo "::group::$side"; cat "logs/$side.log"; echo "::endgroup::"
           done
           for side in baseline candidate; do
-            uri=$(python -c "import json,glob,sys; f=glob.glob(f'eval_results/ci/{sys.argv[1]}/*/run.json'); print(json.load(open(f[0])).get('session_s3_uri','') if f else '')" "$side")
-            echo "${side}_s3=$uri" >> "$GITHUB_OUTPUT"
-            echo "$side session: ${uri:-none}"
+            key=$(python -c "import json,glob,sys; f=glob.glob(f'eval_results/ci/{sys.argv[1]}/*/run.json'); print(json.load(open(f[0])).get('session_s3_key','') if f else '')" "$side")
+            echo "${side}_s3_key=$key" >> "$GITHUB_OUTPUT"
+            echo "$side session: ${key:-none}"
           done
           echo "baseline exit $base_rc, candidate exit $cand_rc"
           [ "$base_rc" -eq 0 ] && [ "$cand_rc" -eq 0 ]
+      # Artifacts are public too: replace the account ID in the run folder's text
+      # files (config.json, run.json, events.jsonl, ...) before uploading.
+      - name: Remove the AWS account ID from the run folder
+        if: always() && env.ACCOUNT_ID != ''
+        run: python ci_scrub.py eval_results/ci --account "$ACCOUNT_ID"
       - name: Upload the run folder
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -217,7 +258,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Set failure status
-        if: failure() || cancelled()
+        if: (failure() || cancelled()) && env.CANDIDATE_SESSION_ID == ''
         working-directory: .
         env:
           JOB_STATUS: ${{ job.status }}
@@ -242,9 +283,10 @@ jobs:
       SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       SCENARIO: ${{ needs.analysis.outputs.scenario }}
-      # Where each side's session lives in S3, for graders that read it directly.
-      BASELINE_S3: ${{ needs.analysis.outputs.baseline_s3 }}
-      CANDIDATE_S3: ${{ needs.analysis.outputs.candidate_s3 }}
+      # Where each side's session lives in the evaluation Runtime's bucket, for
+      # graders that read S3 directly (they get the bucket from AWS, not GitHub).
+      BASELINE_S3_KEY: ${{ needs.analysis.outputs.baseline_s3_key }}
+      CANDIDATE_S3_KEY: ${{ needs.analysis.outputs.candidate_s3_key }}
     defaults:
       run:
         shell: bash
@@ -278,7 +320,7 @@ jobs:
           mkdir -p results
       # No AWS access in this job. Rules on the candidate decides the result;
       # Rules on the baseline is for comparison only. LLM Judge and Pairwise get
-      # both sides (folders here, S3 URIs in BASELINE_S3 / CANDIDATE_S3) and are
+      # both sides (folders here, S3 keys in BASELINE_S3_KEY / CANDIDATE_S3_KEY) and are
       # still entry points; they will need Bedrock and S3 later.
       - name: Rules (candidate)
         timeout-minutes: 2
@@ -309,7 +351,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Set final status
-        if: always()
+        # A re-grade of an existing session does not evaluate this commit.
+        if: always() && inputs.candidate_session_id == ''
         working-directory: .
         env:
           JOB_STATUS: ${{ job.status }}
@@ -322,3 +365,42 @@ jobs:
           gh api "repos/$REPO/statuses/$SHA" \
             -f state="$state" -f context="$STATUS_CONTEXT" \
             -f description="$desc" -f target_url="$RUN_URL"
+
+  # GitHub keeps one pending job per concurrency group, so a third request
+  # cancels the one that is waiting before it runs any step. Without this job
+  # that leaves only the label and the "Queued" status. Also covers a
+  # cancellation while running.
+  cancelled:
+    name: Report a cancelled evaluation
+    needs: [queued, analysis, grade]
+    if: >-
+      always() && needs.queued.result == 'success' && inputs.candidate_session_id == '' &&
+      (needs.analysis.result == 'cancelled' || needs.grade.result == 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      statuses: write
+      issues: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PR: ${{ github.event.pull_request.number }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Set error status
+        run: |
+          gh api "repos/$REPO/statuses/$SHA" \
+            -f state=error -f context="$STATUS_CONTEXT" \
+            -f description="Cancelled before it finished (e.g. replaced in the queue). Add the $LABEL label to run it again." \
+            -f target_url="$RUN_URL"
+      # Only while the PR still points at this commit: after a new commit the
+      # label belongs to the newer request (mark-not-evaluated handles that).
+      - name: Remove the label so it can be added again
+        if: github.event_name == 'pull_request'
+        run: |
+          head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          if [ "$head" = "$SHA" ]; then
+            gh api -X DELETE "repos/$REPO/issues/$PR/labels/$LABEL" || echo "label already removed"
+          fi
