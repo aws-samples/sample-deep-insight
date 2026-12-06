@@ -64,22 +64,36 @@ evaluation_needed label (or manual run)
 
 The two jobs run on separate runners. `needs: analysis` starts `grade` only
 after `analysis` succeeded, and the run folder travels between them as an
-artifact. Splitting them means a grader problem can be fixed and re-run with
-"Re-run failed jobs" without repeating the analysis, AWS credentials and the
-environment approval apply only to `analysis`, and only `analysis` has to be
-serialized.
+artifact. Splitting them means a transient `grade` failure can be retried
+with "Re-run failed jobs" without repeating the analysis, AWS credentials and
+the environment approval apply only to `analysis`, and only `analysis` has to
+be serialized.
+
+A re-run uses the workflow and code of the original commit, so it does not pick
+up a grader fix pushed afterwards. To grade an existing session with fixed
+graders, run the workflow manually with `session_id` from a ref that has the
+fix and that the environment allows (for example `main` after the fix is
+merged), or push the fix to the pull request and add the label again (a new
+analysis).
 
 There is one evaluation Runtime, so `analysis` uses a repository-wide
 `concurrency` group (`eval-harness-runtime`, `cancel-in-progress: false`):
 analyses from different pull requests run one at a time. GitHub keeps at most
 one pending run per group, so a third request while one runs and one waits
-replaces the waiting one.
+replaces the waiting one. The `queued` job marks the commit "Queued for the
+evaluation Runtime." before the lock, and the `cancelled` job turns a cancelled
+evaluation (queued or running) into an error status and removes the label, so
+adding it again re-runs the evaluation.
 
 The run counts as completed only when the stream ends with `workflow_complete`
 carrying a session ID **and** the session's `output/job_status.json` says
 `Success`. The Runtime writes that file before it releases
 `workflow_complete`. If the response stream breaks, the Runtime stops the run
 (and records `Failed`), so there is nothing to wait for: `analysis` fails.
+Runtime images built since 2026-10-07 (#134) write `job_status.json`; an older
+image is never built by this workflow, and a session from one is reported as
+`job_status_missing` rather than assumed successful. A failed S3 download is
+reported as `download_failed`.
 
 ## Implemented now
 
@@ -88,7 +102,8 @@ carrying a session ID **and** the session's `output/job_status.json` says
   manual `workflow_dispatch`; pull requests from forks never reach it.
 - **Manual run inputs:** `scenario` (empty means the `EVAL_SCENARIO`
   variable) and `session_id` (download and grade an existing session without a
-  new analysis).
+  new analysis). A re-grade does not change the commit status, since it does
+  not evaluate the commit; its duration and cost show as unknown.
 - **`run_eval.py`**
   - `--no-grade`: run and download only. The exit status is 0 only if every
     run completed (see above) and downloaded at least one file.
@@ -103,9 +118,16 @@ carrying a session ID **and** the session's `output/job_status.json` says
   `core_pass` is false). Factcheck, LLM Judge and Pairwise are entry points
   that receive the run folder and print Hello World. `ci_summary.py` writes the
   run and score table to the job summary.
-- **Commit status** `Eval harness / evaluated commit`: pending when
-  `analysis` starts, failure or error if it does not complete, and success,
-  failure or error when `grade` ends.
+- **Commit status** `Eval harness / evaluated commit`: pending ("Queued")
+  from `queued`, pending ("Analysis running") when `analysis` starts, failure
+  or error if it does not complete, success, failure or error when `grade`
+  ends, and error from `cancelled`.
+- **AWS account ID stays out of GitHub.** The repository is public, so logs,
+  job summaries and artifacts can be read by any signed-in user. The two ARNs
+  are environment secrets (printed as `***`), the account ID is masked with
+  `::add-mask::` right after the AWS login, and `ci_scrub.py` replaces it with
+  `<aws-account-id>` in the run folder's text files before the upload.
+  Internal copies (S3, CloudWatch, local runs) keep the real values.
 - **Timeouts:** `analysis` 60 minutes (`run_eval.py --timeout 3000`), `grade`
   15 minutes.
 
@@ -113,12 +135,12 @@ carrying a session ID **and** the session's `output/job_status.json` says
 
 GitHub environment `eval-harness`:
 
-| Variable | Value |
-|---|---|
-| `EVAL_AWS_ROLE_ARN` | role from `infra/github-oidc.yaml` |
-| `EVAL_RUNTIME_ARN` | evaluation Runtime (`eval_runtime.py create`) |
-| `EVAL_REGION` | `us-west-2` |
-| `EVAL_SCENARIO` | scenario for labeled runs, e.g. `jungle_market_simple` |
+| Name | Kind | Value |
+|---|---|---|
+| `EVAL_AWS_ROLE_ARN` | secret | role from `infra/github-oidc.yaml` |
+| `EVAL_RUNTIME_ARN` | secret | evaluation Runtime (`eval_runtime.py create`) |
+| `EVAL_REGION` | variable | `us-west-2` |
+| `EVAL_SCENARIO` | variable | scenario for labeled runs, e.g. `jungle_market_simple` |
 
 The environment's required reviewers approve each `analysis` run. Its
 deployment branch policy must allow the refs the workflow runs on: for
