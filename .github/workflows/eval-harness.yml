@@ -8,6 +8,15 @@ on:
   pull_request:
     types: [opened, labeled, synchronize]
   workflow_dispatch:
+    inputs:
+      scenario:
+        description: Scenario from eval-harness/config/scenarios.yaml (empty = EVAL_SCENARIO variable)
+        required: false
+        default: ''
+      session_id:
+        description: Grade an existing session instead of running a new analysis (optional)
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -60,15 +69,137 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: gh api -X DELETE "repos/$REPO/issues/$PR/labels/$LABEL"
 
-  evaluate:
-    name: Sequential evaluator smoke checks
+  # Marks the commit before the analysis waits for the Runtime lock, so a request
+  # that is cancelled while queued still leaves a trace (see `cancelled`).
+  queued:
+    name: Queue for the evaluation Runtime
     # `labeled` fires for any label, so check that this event added ours.
+    # Fork PRs cannot get OIDC credentials, so only this repository's PRs run.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event.action == 'labeled' && github.event.label.name == 'evaluation_needed') ||
-      (github.event.action == 'opened' && contains(github.event.pull_request.labels.*.name, 'evaluation_needed'))
+      (github.event.pull_request.head.repo.full_name == github.repository && (
+        (github.event.action == 'labeled' && github.event.label.name == 'evaluation_needed') ||
+        (github.event.action == 'opened' && contains(github.event.pull_request.labels.*.name, 'evaluation_needed'))))
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 2
+    permissions:
+      statuses: write
+    steps:
+      - name: Set queued status
+        # A re-grade of an existing session does not evaluate this commit.
+        if: inputs.session_id == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api "repos/$REPO/statuses/$SHA" \
+            -f state=pending -f context="$STATUS_CONTEXT" \
+            -f description="Queued for the evaluation Runtime." -f target_url="$RUN_URL"
+
+  analysis:
+    name: Analysis on the evaluation Runtime
+    needs: queued
+    runs-on: ubuntu-latest
+    # jungle_market takes about 25 minutes, jungle_market_simple about 13.
+    timeout-minutes: 60
+    # Approval, allowed refs, and the AWS role/Runtime ARNs (secrets) live here.
+    environment: eval-harness
+    # One evaluation Runtime: analyses from all PRs run one at a time.
+    concurrency:
+      group: eval-harness-runtime
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+      statuses: write
+    outputs:
+      scenario: ${{ steps.analysis.outputs.scenario }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      AWS_REGION: ${{ vars.EVAL_REGION || 'us-west-2' }}
+      # Secrets, so the ARNs (which contain the AWS account ID) print as *** in
+      # this public repository's logs.
+      EVAL_RUNTIME_ARN: ${{ secrets.EVAL_RUNTIME_ARN }}
+      SCENARIO: ${{ inputs.scenario || vars.EVAL_SCENARIO || 'jungle_market_simple' }}
+      SESSION_ID: ${{ inputs.session_id }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: eval-harness
+    steps:
+      - name: Set pending status
+        if: env.SESSION_ID == ''
+        working-directory: .
+        run: |
+          gh api "repos/$REPO/statuses/$SHA" \
+            -f state=pending -f context="$STATUS_CONTEXT" \
+            -f description="Analysis running on the evaluation Runtime." -f target_url="$RUN_URL"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: eval-harness/requirements.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ secrets.EVAL_AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: eval-harness-${{ github.run_id }}
+          role-duration-seconds: 7200
+          mask-aws-account-id: true
+      # The account ID also appears in the bucket name, image URIs and ARNs that
+      # run_eval.py prints; mask it for every later step of this job.
+      - name: Mask the AWS account ID
+        run: |
+          account=$(aws sts get-caller-identity --query Account --output text)
+          echo "::add-mask::$account"
+          echo "ACCOUNT_ID=$account" >> "$GITHUB_ENV"
+      - name: Run analysis and download the session
+        id: analysis
+        run: |
+          echo "scenario=$SCENARIO" >> "$GITHUB_OUTPUT"
+          args=(--scenario "$SCENARIO" --tag ci --no-grade --timeout 3000)
+          if [ -n "$SESSION_ID" ]; then args+=(--session-id "$SESSION_ID"); fi
+          python run_eval.py "${args[@]}"
+      # Artifacts are public too: replace the account ID in the run folder's text
+      # files (config.json, run.json, events.jsonl, ...) before uploading.
+      - name: Remove the AWS account ID from the run folder
+        if: always() && env.ACCOUNT_ID != ''
+        run: python ci_scrub.py eval_results/ci --account "$ACCOUNT_ID"
+      - name: Upload the run folder
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: eval-run
+          path: eval-harness/eval_results/ci/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Set failure status
+        if: (failure() || cancelled()) && env.SESSION_ID == ''
+        working-directory: .
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          if [ "$JOB_STATUS" = cancelled ]; then state=error; desc="Analysis was cancelled."
+          else state=failure; desc="Analysis did not complete on the evaluation Runtime."; fi
+          gh api "repos/$REPO/statuses/$SHA" \
+            -f state="$state" -f context="$STATUS_CONTEXT" \
+            -f description="$desc" -f target_url="$RUN_URL"
+
+  grade:
+    name: Grade (rules, factcheck, judge, pairwise)
+    needs: analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       statuses: write
@@ -77,50 +208,64 @@ jobs:
       REPO: ${{ github.repository }}
       SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      # Fork PRs get a read-only token, so they skip the status updates.
-      SET_STATUS: ${{ github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository }}
+      SCENARIO: ${{ needs.analysis.outputs.scenario }}
     defaults:
       run:
         shell: bash
         working-directory: eval-harness
     steps:
-      - name: Set pending status
-        if: env.SET_STATUS == 'true'
-        working-directory: .
-        run: |
-          gh api "repos/$REPO/statuses/$SHA" \
-            -f state=pending -f context="$STATUS_CONTEXT" \
-            -f description="Evaluation running." -f target_url="$RUN_URL"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
-      - name: Prepare evaluator logs
-        run: mkdir -p results
-      # See eval-harness/CI.md for the planned full evaluation.
+          cache: pip
+          cache-dependency-path: eval-harness/requirements.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: eval-run
+          path: eval-harness/eval_results/ci/
+      - name: Locate the run folder
+        run: |
+          dirs=(eval_results/ci/*/)
+          if [ "${#dirs[@]}" -ne 1 ] || [ ! -d "${dirs[0]}" ]; then
+            echo "expected exactly one run folder, found: ${dirs[*]}"; exit 1
+          fi
+          echo "RUN_DIR=${dirs[0]%/}" >> "$GITHUB_ENV"
+          mkdir -p results
+      # No AWS access in this job. Factcheck, LLM Judge and Pairwise are still
+      # entry points; LLM Judge and Pairwise will need Bedrock and S3 later.
       - name: Rules
-        timeout-minutes: 1
-        run: python graders/rules.py | tee results/rules.log
+        timeout-minutes: 2
+        run: python grade.py "$RUN_DIR" --scenario "$SCENARIO" | tee results/rules.log
       - name: Factcheck
         timeout-minutes: 1
-        run: python graders/factcheck.py | tee results/factcheck.log
+        run: python graders/factcheck.py "$RUN_DIR" | tee results/factcheck.log
       - name: LLM Judge
         timeout-minutes: 1
-        run: python graders/judge.py | tee results/judge.log
+        run: python graders/judge.py "$RUN_DIR" | tee results/judge.log
       - name: Pairwise
         timeout-minutes: 1
-        run: python graders/pairwise.py | tee results/pairwise.log
-      - name: Upload evaluator logs
+        run: python graders/pairwise.py "$RUN_DIR" | tee results/pairwise.log
+      - name: Summary
+        if: always() && env.RUN_DIR != ''
+        run: python ci_summary.py "$RUN_DIR" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload scores and logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: eval-evaluator-logs
-          path: eval-harness/results/*.log
-          if-no-files-found: error
+          name: eval-scores
+          path: |
+            eval-harness/results/*.log
+            eval-harness/eval_results/ci/*/scores.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Set final status
-        if: always() && env.SET_STATUS == 'true'
+        # A re-grade of an existing session does not evaluate this commit.
+        if: always() && inputs.session_id == ''
         working-directory: .
         env:
           JOB_STATUS: ${{ job.status }}
@@ -133,3 +278,42 @@ jobs:
           gh api "repos/$REPO/statuses/$SHA" \
             -f state="$state" -f context="$STATUS_CONTEXT" \
             -f description="$desc" -f target_url="$RUN_URL"
+
+  # GitHub keeps one pending job per concurrency group, so a third request
+  # cancels the one that is waiting before it runs any step. Without this job
+  # that leaves only the label and the "Queued" status. Also covers a
+  # cancellation while running.
+  cancelled:
+    name: Report a cancelled evaluation
+    needs: [queued, analysis, grade]
+    if: >-
+      always() && needs.queued.result == 'success' && inputs.session_id == '' &&
+      (needs.analysis.result == 'cancelled' || needs.grade.result == 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      statuses: write
+      issues: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PR: ${{ github.event.pull_request.number }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Set error status
+        run: |
+          gh api "repos/$REPO/statuses/$SHA" \
+            -f state=error -f context="$STATUS_CONTEXT" \
+            -f description="Cancelled before it finished (e.g. replaced in the queue). Add the $LABEL label to run it again." \
+            -f target_url="$RUN_URL"
+      # Only while the PR still points at this commit: after a new commit the
+      # label belongs to the newer request (mark-not-evaluated handles that).
+      - name: Remove the label so it can be added again
+        if: github.event_name == 'pull_request'
+        run: |
+          head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          if [ "$head" = "$SHA" ]; then
+            gh api -X DELETE "repos/$REPO/issues/$PR/labels/$LABEL" || echo "label already removed"
+          fi
