@@ -246,7 +246,8 @@ jobs:
       # files (config.json, run.json, events.jsonl, ...) before uploading.
       - name: Remove the AWS account ID from the run folder
         if: always() && env.ACCOUNT_ID != ''
-        run: python ci_scrub.py eval_results/ci --account "$ACCOUNT_ID"
+        # logs/ holds run_eval.py's output for each side, which prints the bucket.
+        run: python ci_scrub.py eval_results/ci logs --account "$ACCOUNT_ID"
       - name: Upload the run folder
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
