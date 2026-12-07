@@ -17,6 +17,11 @@ on:
         description: Grade an existing session instead of running a new analysis (optional)
         required: false
         default: ''
+      build_image:
+        description: Build this ref's managed-agentcore/ and set it on the evaluation Runtime first
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -99,14 +104,16 @@ jobs:
             -f description="Queued for the evaluation Runtime." -f target_url="$RUN_URL"
 
   analysis:
-    name: Analysis on the evaluation Runtime
+    name: Build image and run analysis on the evaluation Runtime
     needs: queued
     runs-on: ubuntu-latest
-    # jungle_market takes about 25 minutes, jungle_market_simple about 13.
-    timeout-minutes: 60
+    # Build step up to 30 minutes plus the analysis (run_eval.py --timeout 3000,
+    # jungle_market about 25 minutes, jungle_market_simple about 13).
+    timeout-minutes: 90
     # Approval, allowed refs, and the AWS role/Runtime ARNs (secrets) live here.
     environment: eval-harness
-    # One evaluation Runtime: analyses from all PRs run one at a time.
+    # One evaluation Runtime: image update plus analysis, one PR at a time, so a
+    # PR never runs on another PR's image.
     concurrency:
       group: eval-harness-runtime
       cancel-in-progress: false
@@ -127,6 +134,8 @@ jobs:
       EVAL_RUNTIME_ARN: ${{ secrets.EVAL_RUNTIME_ARN }}
       SCENARIO: ${{ inputs.scenario || vars.EVAL_SCENARIO || 'jungle_market_simple' }}
       SESSION_ID: ${{ inputs.session_id }}
+      # Labeled PRs always build; a manual run can skip it to evaluate the current image.
+      BUILD_IMAGE: ${{ github.event_name != 'workflow_dispatch' || inputs.build_image }}
     defaults:
       run:
         shell: bash
@@ -142,6 +151,22 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          # For a PR the checkout is its merge commit; HEAD^1 is the base side,
+          # used to see which paths the PR changes.
+          fetch-depth: 2
+      # Only the AgentCore Runtime image is rebuilt. The Fargate code executor
+      # (managed-agentcore/fargate-runtime/) stays as deployed for both
+      # Runtimes, so its changes are not part of this evaluation.
+      - name: Warn about changes that are not evaluated
+        if: github.event_name == 'pull_request'
+        working-directory: .
+        run: |
+          changed=$(git diff --name-only HEAD^1 HEAD -- managed-agentcore/fargate-runtime/)
+          if [ -n "$changed" ]; then
+            msg="This PR changes managed-agentcore/fargate-runtime/, which this evaluation does not deploy: the Fargate code executor runs the image already deployed."
+            echo "::warning title=Not evaluated::$msg"
+            { echo "> [!WARNING]"; echo "> $msg"; echo ">"; echo "> Changed: $(echo $changed | tr '\n' ' ')"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
@@ -163,6 +188,15 @@ jobs:
           account=$(aws sts get-caller-identity --query Account --output text)
           echo "::add-mask::$account"
           echo "ACCOUNT_ID=$account" >> "$GITHUB_ENV"
+      # The checkout is the PR's merge commit (or the dispatched ref). Its
+      # managed-agentcore/ becomes eval-<commit> in the eval-only ECR
+      # repository (the build role cannot push anywhere else), and the
+      # evaluation Runtime is pinned to that digest. Skipped when re-grading.
+      - name: Build image and set it on the evaluation Runtime
+        id: image
+        if: env.SESSION_ID == '' && env.BUILD_IMAGE == 'true'
+        timeout-minutes: 30
+        run: python build_image.py --rev HEAD
       - name: Run analysis and download the session
         id: analysis
         run: |
@@ -188,8 +222,10 @@ jobs:
         working-directory: .
         env:
           JOB_STATUS: ${{ job.status }}
+          BUILD_OUTCOME: ${{ steps.image.outcome }}
         run: |
           if [ "$JOB_STATUS" = cancelled ]; then state=error; desc="Analysis was cancelled."
+          elif [ "$BUILD_OUTCOME" = failure ]; then state=failure; desc="Image build failed; the analysis did not run."
           else state=failure; desc="Analysis did not complete on the evaluation Runtime."; fi
           gh api "repos/$REPO/statuses/$SHA" \
             -f state="$state" -f context="$STATUS_CONTEXT" \

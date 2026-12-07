@@ -52,7 +52,10 @@ Limits:
 
 ```text
 evaluation_needed label (or manual run)
-  → analysis job  (environment eval-harness, OIDC, about 13 to 25 minutes)
+  → analysis job  (environment eval-harness, OIDC, about 15 to 30 minutes)
+       build_image.py: build the checkout's managed-agentcore/ as eval-<commit>
+         in the eval-only ECR repository (skipped if that tag exists) and pin
+         the evaluation Runtime to it
        run_eval.py --no-grade: upload the scenario data if it changed,
        invoke the evaluation Runtime once, answer plan reviews,
        wait for workflow_complete, download the session, check job_status.json
@@ -78,7 +81,11 @@ analysis).
 
 There is one evaluation Runtime, so `analysis` uses a repository-wide
 `concurrency` group (`eval-harness-runtime`, `cancel-in-progress: false`):
-analyses from different pull requests run one at a time. GitHub keeps at most
+image update and analysis from different pull requests run one at a time, so
+a pull request never runs on another pull request's image. The build is a step
+of `analysis` rather than its own job because every job that uses the
+`eval-harness` environment needs its own approval; one job means one approval
+per evaluation. GitHub keeps at most
 one pending run per group, so a third request while one runs and one waits
 replaces the waiting one. The `queued` job marks the commit "Queued for the
 evaluation Runtime." before the lock, and the `cancelled` job turns a cancelled
@@ -101,9 +108,29 @@ reported as `download_failed`.
   `analysis` runs for `labeled` (our label only), `opened` with the label, and
   manual `workflow_dispatch`; pull requests from forks never reach it.
 - **Manual run inputs:** `scenario` (empty means the `EVAL_SCENARIO`
-  variable) and `session_id` (download and grade an existing session without a
-  new analysis). A re-grade does not change the commit status, since it does
-  not evaluate the commit; its duration and cost show as unknown.
+  variable), `session_id` (download and grade an existing session without a
+  new analysis or build) and `build_image` (default true; false evaluates the
+  image the Runtime already has). A re-grade does not change the commit
+  status, since it does not evaluate the commit; its duration and cost show as
+  unknown.
+- **`build_image.py --rev HEAD`**: the revision resolves to one commit (for a
+  pull request, its merge commit), which gives both the tag
+  `eval-<first 12 characters>` and the source. Images go to the eval-only ECR
+  repository `deep-insight-eval-runtime`. If it has the tag, no build.
+  Otherwise `git archive` of `managed-agentcore/` at that commit goes to
+  `s3://<Runtime bucket>/eval-harness/image-sources/<tag>.zip` and the
+  `deep-insight-eval-image-builder` CodeBuild project builds and pushes it
+  (about 2 minutes). A build still running after 25 minutes is stopped. Once
+  the evaluation Runtime is READY (a cancelled run can leave it UPDATING), it
+  is updated to the image pinned by digest, unless it already runs that
+  digest. It refuses the users' Runtime. A failed build is reported as "Image
+  build failed".
+- **Not evaluated: `managed-agentcore/fargate-runtime/`.** Only the AgentCore
+  Runtime image is rebuilt. Both Runtimes start code-executor tasks from the
+  same deployed ECS task definition, so a pull request's Fargate changes do
+  not run here. The `analysis` job adds a warning (annotation and job summary)
+  when a pull request touches that folder. Evaluating them would need a
+  per-evaluation Fargate image and task definition.
 - **`run_eval.py`**
   - `--no-grade`: run and download only. The exit status is 0 only if every
     run completed (see above) and downloaded at least one file.
@@ -128,8 +155,8 @@ reported as `download_failed`.
   `::add-mask::` right after the AWS login, and `ci_scrub.py` replaces it with
   `<aws-account-id>` in the run folder's text files before the upload.
   Internal copies (S3, CloudWatch, local runs) keep the real values.
-- **Timeouts:** `analysis` 60 minutes (`run_eval.py --timeout 3000`), `grade`
-  15 minutes.
+- **Timeouts:** `analysis` 90 minutes (build step 30, `run_eval.py --timeout
+  3000`), `grade` 15 minutes.
 
 ### Configuration
 
@@ -141,6 +168,7 @@ GitHub environment `eval-harness`:
 | `EVAL_RUNTIME_ARN` | secret | evaluation Runtime (`eval_runtime.py create`) |
 | `EVAL_REGION` | variable | `us-west-2` |
 | `EVAL_SCENARIO` | variable | scenario for labeled runs, e.g. `jungle_market_simple` |
+| `EVAL_IMAGE_BUILDER` | variable | optional; CodeBuild project, default `deep-insight-eval-image-builder` |
 
 The environment's required reviewers approve each `analysis` run. Its
 deployment branch policy must allow the refs the workflow runs on: for
@@ -165,12 +193,34 @@ configuration, put and get `uploads/eval-*` and `deep-insight/feedback/*`, and
 list and get `deep-insight/fargate_sessions/*`. It cannot invoke the Runtime
 that serves users.
 
+Then the image builder (`infra/eval-image-builder.yaml`):
+
+```bash
+aws cloudformation deploy --region us-west-2 \
+  --stack-name deep-insight-eval-image-builder \
+  --template-file eval-harness/infra/eval-image-builder.yaml \
+  --capabilities CAPABILITY_IAM \
+  --parameter-overrides SourceBucketName=<Runtime S3_BUCKET_NAME> \
+    EvalRuntimeArn=<eval runtime ARN> EvalRuntimeRoleArn=<its execution role ARN>
+```
+
+It creates the eval-only ECR repository `deep-insight-eval-runtime` (it keeps
+the newest 100 images), the CodeBuild project (ARM64, privileged for Docker)
+and its role. The build role can read the source zips and push **only to the
+eval repository**, so neither `build_image.py` nor an overridden buildspec can
+write the repository the users' Runtime pulls from (its `latest` or any other
+tag). The buildspec's `eval-*` tag check only catches mistakes early. The
+evaluation Runtime's execution role must be able to pull from the eval
+repository. The stack also adds a policy to the GitHub role: upload source
+zips, start, read and stop that build, describe the eval repository and its
+images, and update only the evaluation Runtime (passing only its own
+execution role).
+
 ### Not done yet
 
-- New pull request commits are **not** built into the evaluation Runtime: it
-  runs whatever image is set (`eval_runtime.py set-image`), and `config.json`
-  records which. Building the pull request's code and setting the image before
-  `analysis` is the next step.
+- Source zips are not cleaned up: each built commit leaves one in S3 (ECR
+  expires images beyond the newest 100).
+- Evaluating `managed-agentcore/fargate-runtime/` changes (see above).
 - Agent-level unit runs with planted errors, the real Factcheck, LLM Judge and
   Pairwise graders, Langfuse logging and a merge-blocking verdict (#175).
 
