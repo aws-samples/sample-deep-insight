@@ -1,6 +1,6 @@
 """Build managed-agentcore/ at a git revision and serve it from an endpoint of the evaluation Runtime.
 
-    python build_image.py [--rev HEAD] [--endpoint candidate] [--runtime-arn ARN] [--region R]
+    python build_image.py [--rev HEAD] [--endpoint candidate] [--runtime-arn ARN] [--region R] [--repository NAME]
 
 Used by the `analysis` job (eval-harness/CI.md) before run_eval.py. CI calls it
 twice on the one evaluation Runtime: `--rev HEAD^1 --endpoint baseline` (the
@@ -8,26 +8,35 @@ base side of the pull request's merge commit) and `--rev HEAD --endpoint
 candidate` (the merge commit itself), then runs the same scenario on both
 endpoints.
 
-1. The tag is `eval-<first 12 characters of the commit>`, in the repository
-   the evaluation Runtime already pulls from.
-2. If ECR already has that tag, the build is skipped (same commit, e.g. an
-   unchanged base branch, or the label re-added).
-3. Otherwise `git archive` zips managed-agentcore/ at that revision, the zip
-   goes to s3://<Runtime bucket>/eval-harness/image-sources/<tag>.zip, and the
-   CodeBuild project from infra/eval-image-builder.yaml builds and pushes it.
-   That project only pushes `eval-*` tags, never `latest`.
-4. The endpoint is pointed at a Runtime version running that image, pinned by
+1. The revision is resolved to one commit, which gives both the tag
+   (`eval-<first 12 characters>`) and the source, so they cannot disagree.
+2. Images go to the eval-only ECR repository (infra/eval-image-builder.yaml,
+   default `deep-insight-eval-runtime`), never to the repository the users'
+   Runtime pulls from. The build role can only push there, so not even an
+   overridden buildspec can write the users' `latest`.
+3. If that repository already has the tag, the build is skipped (same commit,
+   e.g. an unchanged base branch, or the label re-added).
+4. Otherwise `git archive` zips managed-agentcore/ at that commit, the zip goes
+   to s3://<Runtime bucket>/eval-harness/image-sources/<tag>.zip, and the
+   CodeBuild project builds and pushes it. A build that runs past the deadline
+   is stopped, not left running.
+5. The endpoint is pointed at a Runtime version running that image, pinned by
    digest:
    - if the endpoint already serves that digest with the Runtime's current
      settings (environment variables), nothing changes;
    - otherwise the latest version is used if it runs that digest, else a new
      version is created (eval_runtime.py's update), and the endpoint is
      created or updated to it.
-   With `--endpoint DEFAULT` only step 4's runtime update applies, since
-   DEFAULT always follows the latest version.
+   Before changing anything it waits for the Runtime to be READY (a cancelled
+   earlier run may have left it UPDATING). With `--endpoint DEFAULT` only the
+   runtime update applies, since DEFAULT always follows the latest version.
 
-Prints the pinned image URI and writes `image=<uri>` and `version=<n>` to
-$GITHUB_OUTPUT. Refuses to touch the Runtime that serves users.
+Prints the pinned image URI and writes `image=<uri>`, `version=<n>` and
+`commit=<sha>` to $GITHUB_OUTPUT. Refuses to touch the Runtime that serves
+users.
+
+Only the AgentCore Runtime image is built: the Fargate code executor
+(managed-agentcore/fargate-runtime/) stays as deployed for both Runtimes.
 """
 import argparse
 import os
@@ -45,6 +54,10 @@ import eval_runtime  # noqa: E402
 
 SOURCE_PREFIX = "eval-harness/image-sources/"
 DEFAULT_PROJECT = "deep-insight-eval-image-builder"
+DEFAULT_REPOSITORY = "deep-insight-eval-runtime"
+# Below the workflow step's 30-minute timeout, so the build is stopped here
+# (and the message is printed) instead of the step being killed mid-build.
+BUILD_DEADLINE_S = 25 * 60
 
 
 def log(msg):
@@ -74,12 +87,11 @@ def image_tag(commit):
     return f"eval-{commit[:12]}"
 
 
-def repository_of(image_uri):
-    """registry/repo from registry/repo:tag or registry/repo@sha256:..."""
-    if "@" in image_uri:
-        return image_uri.split("@", 1)[0]
-    last = image_uri.rsplit("/", 1)[-1]
-    return image_uri.rsplit(":", 1)[0] if ":" in last else image_uri
+def repository_uri(ecr, name):
+    try:
+        return ecr.describe_repositories(repositoryNames=[name])["repositories"][0]["repositoryUri"]
+    except ecr.exceptions.RepositoryNotFoundException:
+        raise SystemExit(f"ECR repository {name!r} not found: deploy infra/eval-image-builder.yaml first")
 
 
 def tag_exists(ecr, repo_name, tag):
@@ -97,26 +109,30 @@ def source_zip(dest, commit):
     return dest
 
 
-def run_build(codebuild, logs, project, bucket, key, tag, timeout_s=1800, poll_s=15):
+def run_build(codebuild, logs, project, bucket, key, tag, timeout_s=BUILD_DEADLINE_S, poll_s=15):
     build = codebuild.start_build(
         projectName=project,
         sourceTypeOverride="S3",
         sourceLocationOverride=f"{bucket}/{key}",
         environmentVariablesOverride=[{"name": "IMAGE_TAG", "value": tag, "type": "PLAINTEXT"}],
     )["build"]
-    log(f"CodeBuild {build['id']} started")
+    build_id = build["id"]
+    log(f"CodeBuild {build_id} started")
     deadline = time.monotonic() + timeout_s
     while True:
-        build = codebuild.batch_get_builds(ids=[build["id"]])["builds"][0]
-        if build.get("buildComplete"):
+        # The client retries throttling (adaptive mode); an empty answer just means "ask again".
+        builds = codebuild.batch_get_builds(ids=[build_id]).get("builds") or []
+        if builds and builds[0].get("buildComplete"):
+            build = builds[0]
             break
         if time.monotonic() > deadline:
-            raise SystemExit(f"CodeBuild {build['id']} did not finish in {timeout_s // 60} minutes")
+            codebuild.stop_build(id=build_id)
+            raise SystemExit(f"CodeBuild {build_id} did not finish in {timeout_s // 60} minutes; stopped it")
         time.sleep(poll_s)
     if build["buildStatus"] != "SUCCEEDED":
         show_log_tail(logs, build)
-        raise SystemExit(f"CodeBuild {build['id']} {build['buildStatus']}")
-    log(f"CodeBuild {build['id']} SUCCEEDED")
+        raise SystemExit(f"CodeBuild {build_id} {build['buildStatus']}")
+    log(f"CodeBuild {build_id} SUCCEEDED")
 
 
 def show_log_tail(logs, build, lines=40):
@@ -180,7 +196,8 @@ def point_endpoint(ctl, runtime_id, endpoint, version, timeout_s=600, poll_s=5):
 def serve(ctl, runtime_id, image_uri, region, endpoint):
     """Make `endpoint` serve the image; returns (pinned image, version)."""
     pinned = eval_runtime.pinned(image_uri, region)
-    latest = ctl.get_agent_runtime(agentRuntimeId=runtime_id)
+    # An update that a cancelled run left in progress would make this one fail with ConflictException.
+    latest = eval_runtime.wait_ready(ctl, runtime_id)
     name = latest["agentRuntimeName"]
     if endpoint == "DEFAULT":
         version = version_running(ctl, latest, pinned)
@@ -195,17 +212,16 @@ def serve(ctl, runtime_id, image_uri, region, endpoint):
     return pinned, version
 
 
-def build_and_serve(commit, runtime_arn, region, project, endpoint, clients):
+def build_and_serve(commit, runtime_arn, region, project, repository, endpoint, clients):
     ctl, ecr, s3, codebuild, logs = clients
     runtime_id = runtime_arn.rsplit("/", 1)[-1]
     runtime = ctl.get_agent_runtime(agentRuntimeId=runtime_id)
     if runtime["agentRuntimeName"] == eval_runtime.USERS_NAME:
         raise SystemExit(f"{runtime_arn} is the users' Runtime; build_image.py only updates the evaluation Runtime")
-    repo = repository_of(eval_runtime.image(runtime))
-    repo_name = repo.split("/", 1)[1]
+    repo = repository_uri(ecr, repository)
     tag = image_tag(commit)
 
-    if tag_exists(ecr, repo_name, tag):
+    if tag_exists(ecr, repository, tag):
         log(f"{repo}:{tag} already exists; skipping the build")
     else:
         bucket = (runtime.get("environmentVariables") or {}).get("S3_BUCKET_NAME")
@@ -226,6 +242,8 @@ def main():
     ap.add_argument("--runtime-arn", default=os.environ.get("EVAL_RUNTIME_ARN"))
     ap.add_argument("--region", help="defaults to the region in the Runtime ARN")
     ap.add_argument("--project", default=os.environ.get("EVAL_IMAGE_BUILDER") or DEFAULT_PROJECT)
+    ap.add_argument("--repository", default=os.environ.get("EVAL_ECR_REPOSITORY") or DEFAULT_REPOSITORY,
+                    help=f"eval-only ECR repository (default {DEFAULT_REPOSITORY})")
     args = ap.parse_args()
     if not args.runtime_arn:
         ap.error("--runtime-arn or EVAL_RUNTIME_ARN is required")
@@ -234,10 +252,14 @@ def main():
     log(f"building {args.rev} = {commit[:12]} for endpoint {args.endpoint}")
 
     import boto3
+    from botocore.config import Config
+    retry = Config(retries={"mode": "adaptive", "max_attempts": 10})
     clients = (eval_runtime.client(args.region), boto3.client("ecr", region_name=args.region),
-               boto3.client("s3", region_name=args.region), boto3.client("codebuild", region_name=args.region),
+               boto3.client("s3", region_name=args.region),
+               boto3.client("codebuild", region_name=args.region, config=retry),
                boto3.client("logs", region_name=args.region))
-    uri, version = build_and_serve(commit, args.runtime_arn, args.region, args.project, args.endpoint, clients)
+    uri, version = build_and_serve(commit, args.runtime_arn, args.region, args.project, args.repository,
+                                   args.endpoint, clients)
     print(uri)
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
