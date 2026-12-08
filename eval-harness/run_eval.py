@@ -95,15 +95,24 @@ def runtime_config(region, runtime_arn, qualifier="DEFAULT"):
     comes from the endpoint, not from the runtime's latest configuration.
     """
     runtime_id = runtime_arn.rsplit("/", 1)[-1]
+    out = {"qualifier": qualifier}
     try:
         ctl = boto3.client("bedrock-agentcore-control", region_name=region)
+    except Exception as e:
+        return {**out, "error": f"control client failed: {e}"}
+    version = None
+    try:
         version = ctl.get_agent_runtime_endpoint(agentRuntimeId=runtime_id, endpointName=qualifier).get("liveVersion")
+    except Exception as e:
+        # Keep what can still be known: the runtime's latest configuration, flagged as such.
+        out["endpoint_error"] = f"endpoint {qualifier} lookup failed, recorded the runtime's latest version: {e}"
+    try:
         r = ctl.get_agent_runtime(agentRuntimeId=runtime_id, **({"agentRuntimeVersion": version} if version else {}))
     except Exception as e:
-        return {"error": f"runtime config for endpoint {qualifier} failed: {e}"}
+        return {**out, "error": f"get_agent_runtime failed: {e}"}
     env = r.get("environmentVariables", {}) or {}
     return {
-        "qualifier": qualifier,
+        **out,
         "runtime_version": r.get("agentRuntimeVersion"),
         "runtime_image": ((r.get("agentRuntimeArtifact") or {}).get("containerConfiguration") or {}).get("containerUri"),
         "runtime_updated_at": str(r.get("lastUpdatedAt")),
@@ -354,6 +363,9 @@ def main():
                     help="run and download only; exit status says whether every run completed (CI grades in a later job)")
     ap.add_argument("--qualifier", default="DEFAULT",
                     help="runtime endpoint to invoke (eval-harness CI uses `baseline` and `candidate`)")
+    ap.add_argument("--code-commit",
+                    help="commit whose code the endpoint runs (CI: the baseline's base commit or the PR merge commit); "
+                         "recorded as evaluated_commit next to the checkout's git_sha")
     ap.add_argument("--session-id",
                     help="don't invoke the runtime: download this finished session (one scenario, one repeat)")
     args = ap.parse_args()
@@ -368,8 +380,14 @@ def main():
         ap.error("this is the users' runtime (managed-agentcore/.env RUNTIME_ARN); evals belong on the eval runtime "
                  "(`eval_runtime.py create`). Pass --allow-users-runtime to run here anyway.")
 
-    cfg = {**git_info(), **ci_info(), "runtime_arn": args.runtime_arn, "region": args.region,
-           **runtime_config(args.region, args.runtime_arn, args.qualifier)}
+    if args.session_id:
+        # The endpoint may have moved since that session ran; its version then is not known.
+        runtime = {"qualifier": args.qualifier,
+                   "runtime_note": "re-grade of an existing session: the runtime version it ran on is not recorded"}
+    else:
+        runtime = runtime_config(args.region, args.runtime_arn, args.qualifier)
+    cfg = {**git_info(), **ci_info(), "runtime_arn": args.runtime_arn, "region": args.region, **runtime,
+           **({"evaluated_commit": args.code_commit} if args.code_commit else {})}
     if not args.bucket:
         args.bucket = _runtime_bucket(args.region, args.runtime_arn)
     if not args.bucket:

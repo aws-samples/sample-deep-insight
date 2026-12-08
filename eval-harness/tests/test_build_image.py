@@ -71,6 +71,7 @@ class FakeCtl:
         self.env = env or {"S3_BUCKET_NAME": "bucket-x", "PLANNER_MODEL_ID": "m1"}
         self.versions = {"17": self._version("17", image, self.env)}
         self.endpoints = {}
+        self.endpoint_updates = {}
         self.endpoint_calls = []
         self.statuses = list(statuses)
 
@@ -98,6 +99,13 @@ class FakeCtl:
             return {"liveVersion": self.latest()["agentRuntimeVersion"], "status": "READY"}
         if endpointName not in self.endpoints:
             raise NotFound()
+        pending = self.endpoint_updates.get(endpointName)
+        if pending:  # an update in flight: UPDATING with the old liveVersion, then READY with the new one
+            pending["polls"] -= 1
+            if pending["polls"] >= 0:
+                return {"liveVersion": self.endpoints[endpointName], "status": "UPDATING"}
+            self.endpoints[endpointName] = pending["to"]
+            del self.endpoint_updates[endpointName]
         return {"liveVersion": self.endpoints[endpointName], "status": "READY"}
 
     def create_agent_runtime_endpoint(self, agentRuntimeId, name, agentRuntimeVersion, **_):
@@ -194,6 +202,20 @@ def test_baseline_then_candidate_keep_their_own_versions(fakes, monkeypatch):
     cand = run(c, endpoint="candidate", commit="b" * 40)
     assert base == (f"{EVAL_REPO}@sha256:eval-aaaaaaaaaaaa", "18") and cand == (f"{EVAL_REPO}@sha256:eval-bbbbbbbbbbbb", "19")
     assert ctl.endpoints == {"baseline": "18", "candidate": "19"}
+
+
+def test_endpoint_mid_update_is_waited_for_before_deciding(fakes):
+    """A cancelled run left `baseline` UPDATING from v18 (this image) to v19 (another one):
+    reading liveVersion=18 then would skip, and the baseline would later run v19."""
+    ctl = FakeCtl()
+    ctl.add_version(NEW)                                   # v18: this image
+    ctl.add_version(f"{EVAL_REPO}@sha256:other")           # v19: some other image
+    ctl.endpoints["baseline"] = "18"
+    ctl.endpoint_updates["baseline"] = {"to": "19", "polls": 2}
+    # after the update lands the endpoint serves v19, so it is moved to a version with this image
+    assert run(clients(ctl=ctl, tags={TAG}), endpoint="baseline") == (NEW, "20")
+    assert eval_runtime.image(ctl.versions["20"]) == NEW
+    assert ctl.endpoint_calls == [("update", "baseline", "20")]  # not skipped on the stale liveVersion
 
 
 def test_default_endpoint_only_updates_the_runtime(fakes):

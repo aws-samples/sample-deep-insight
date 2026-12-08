@@ -290,3 +290,26 @@ def test_compare_reports_dev_and_test_apart(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("sys.argv", ["compare.py", str(tag), "--split", "dev"])
     compare.main()
     assert "Test scenarios" not in capsys.readouterr().out
+
+
+class _Ctl:
+    def __init__(self, endpoint_fails):
+        self.endpoint_fails = endpoint_fails
+
+    def get_agent_runtime_endpoint(self, **kw):
+        if self.endpoint_fails:
+            raise RuntimeError("AccessDenied")
+        return {"liveVersion": "7"}
+
+    def get_agent_runtime(self, agentRuntimeId, agentRuntimeVersion=None):
+        return {"agentRuntimeVersion": agentRuntimeVersion or "9",
+                "agentRuntimeArtifact": {"containerConfiguration": {"containerUri": "repo@sha256:x"}},
+                "environmentVariables": {"PLANNER_MODEL_ID": "m1"}}
+
+
+@pytest.mark.parametrize(("fails", "version"), [(False, "7"), (True, "9")])
+def test_runtime_config_keeps_the_version_when_the_endpoint_lookup_fails(monkeypatch, fails, version):
+    monkeypatch.setattr(run_eval.boto3, "client", lambda *a, **k: _Ctl(fails))
+    cfg = run_eval.runtime_config("us-west-2", "arn:x/rt-1", "baseline")
+    assert cfg["runtime_version"] == version and cfg["models"] == {"PLANNER_MODEL_ID": "m1"}
+    assert ("endpoint_error" in cfg) == fails

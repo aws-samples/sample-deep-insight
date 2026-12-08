@@ -82,20 +82,36 @@ code.
 
 - **Baseline** for a pull request is `HEAD^1` of its merge commit, the base
   branch as it was merged against, so the comparison shows only the pull
-  request's change. A manual run uses `baseline_ref` (default `main`). The
+  request's change. A manual run uses `baseline_ref` (default `main`; a branch,
+  a tag or a full commit SHA). The
   production image (`latest`) is not the baseline: it can lag behind the base
   branch and would mix in unrelated changes.
 - **Reuse:** an endpoint that already serves the wanted digest with the current
   settings is left alone, so an unchanged base branch costs no build and no new
   version (about 3 seconds). A version is created only when the image or the
-  settings differ.
+  settings differ. The decision is made only on a READY endpoint: one left
+  CREATING or UPDATING by a cancelled run is waited for first, since its
+  `liveVersion` is about to change.
+- **Each side's commit** is recorded as `evaluated_commit` in its
+  `config.json` (the base commit for the baseline, the merge commit for the
+  candidate) and shown in the summary; `git_sha` stays the checkout's commit.
+- **Live logs:** both sides print to the job log while they run, prefixed
+  `[baseline]` / `[candidate]`, and to `logs/<side>.log`, so a timeout or
+  cancellation still leaves their output.
 - **Both must complete.** Pairwise and LLM Judge need both outputs, so
   `analysis` fails if either side does not complete. Rules on the baseline does
   not gate: a failing base branch is shown in the summary, not blamed on the
   pull request.
 - **Cost:** two sessions per evaluation, about twice the model and Fargate cost
-  of one. Reusing a baseline session for an unchanged base commit and scenario
-  would halve it; not done yet.
+  of one. Reusing a baseline session for an unchanged base commit, scenario and
+  settings would halve it; planned as a follow-up (see Not done yet).
+- **S3 for graders:** only bucket-less keys (`BASELINE_S3_KEY` /
+  `CANDIDATE_S3_KEY`, `deep-insight/fargate_sessions/<session>/`) reach the
+  `grade` job; the bucket name contains the account ID, and GitHub drops job
+  outputs that contain a masked value. Graders that read S3 directly (LLM Judge
+  and Pairwise, once they need more than the downloaded folders) will run with
+  AWS credentials and take the bucket from the evaluation Runtime's
+  `S3_BUCKET_NAME`, never from GitHub.
 - `DEFAULT` ends up on whichever version was created last. CI does not use it;
   check `eval_runtime.py status` before using the evaluation Runtime by hand.
 
@@ -169,8 +185,11 @@ reported as `download_failed`.
   definition.
 - **`run_eval.py --qualifier <endpoint>`** invokes that endpoint and records
   the endpoint's own version, image and models in `config.json` (not the
-  Runtime's latest), and the session's S3 key and URI in `run.json` (CI passes only
-  the key, since the bucket name contains the account ID).
+  Runtime's latest; if the endpoint lookup fails, the latest is recorded with
+  an `endpoint_error`), and the session's S3 key and URI in `run.json` (CI
+  passes only the key, since the bucket name contains the account ID).
+  `--code-commit` adds `evaluated_commit`. A re-grade (`--session-id`) records
+  no runtime version, since the endpoint may have moved since the session ran.
 - **`run_eval.py`**
   - `--no-grade`: run and download only. The exit status is 0 only if every
     run completed (see above) and downloaded at least one file.
@@ -258,6 +277,9 @@ execution role).
 
 ### Not done yet
 
+- Reusing a baseline session: look up an earlier baseline run of the same base
+  commit, scenario and Runtime settings and grade it instead of running it
+  again.
 - Source zips are not cleaned up: each built commit leaves one in S3 (ECR
   expires images beyond the newest 100).
 - Evaluating `managed-agentcore/fargate-runtime/` changes (see above).

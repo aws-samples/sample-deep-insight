@@ -31,7 +31,9 @@ def column(run_dir):
         "S3 key": f"`{run['session_s3_key']}`" if run.get("session_s3_key") else None,
         "Duration": f"{run['duration_s'] / 60:.1f} min" if run.get("duration_s") is not None else "re-download",
         "Artifact files": run.get("artifact_files"),
-        "Runtime version": f"v{cfg['runtime_version']}" if cfg.get("runtime_version") else None,
+        "Code commit": f"`{cfg['evaluated_commit'][:7]}`" if cfg.get("evaluated_commit") else None,
+        "Runtime version": f"v{cfg['runtime_version']}" if cfg.get("runtime_version")
+                           else ("unknown (re-grade)" if cfg.get("runtime_note") else None),
         "Runtime image": f"`...{image[-16:]}`" if image else None,
         "Rules: core_pass": scores.get("core_pass", "not graded"),
         "Rules: fail reasons": ", ".join(scores.get("core_fail_reasons") or []) or None,

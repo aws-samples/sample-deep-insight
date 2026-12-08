@@ -1,6 +1,7 @@
 """Build managed-agentcore/ at a git revision and serve it from an endpoint of the evaluation Runtime.
 
-    python build_image.py [--rev HEAD] [--endpoint candidate] [--runtime-arn ARN] [--region R] [--repository NAME]
+    python build_image.py [--rev HEAD] [--endpoint DEFAULT|baseline|candidate] [--runtime-arn ARN] [--region R]
+                          [--repository NAME]
 
 Used by the `analysis` job (eval-harness/CI.md) before run_eval.py. CI calls it
 twice on the one evaluation Runtime: `--rev HEAD^1 --endpoint baseline` (the
@@ -27,8 +28,9 @@ endpoints.
    - otherwise the latest version is used if it runs that digest, else a new
      version is created (eval_runtime.py's update), and the endpoint is
      created or updated to it.
-   Before changing anything it waits for the Runtime to be READY (a cancelled
-   earlier run may have left it UPDATING). With `--endpoint DEFAULT` only the
+   Before deciding or changing anything it waits for the Runtime and the
+   endpoint to be READY: a cancelled earlier run may have left either one
+   mid-update, and an endpoint's liveVersion is not final until it is READY. With `--endpoint DEFAULT` only the
    runtime update applies, since DEFAULT always follows the latest version.
 
 Prints the pinned image URI and writes `image=<uri>`, `version=<n>` and
@@ -156,9 +158,25 @@ def get_endpoint(ctl, runtime_id, endpoint):
         return None
 
 
+def ready_endpoint(ctl, runtime_id, endpoint, timeout_s=600, poll_s=5):
+    """The endpoint once it is READY (None if it does not exist). While it is
+    CREATING or UPDATING its liveVersion is about to change, so nothing may be
+    decided from it."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        ep = get_endpoint(ctl, runtime_id, endpoint)
+        status = str((ep or {}).get("status", ""))
+        if ep is None or status == "READY":
+            return ep
+        if status.endswith("FAILED") or time.monotonic() > deadline:
+            raise SystemExit(f"endpoint {endpoint} is {status or 'unknown'}; not changing it")
+        log(f"endpoint {endpoint} is {status}; waiting for READY")
+        time.sleep(poll_s)
+
+
 def endpoint_serves(ctl, runtime_id, endpoint, pinned, env):
     """The endpoint's version if it already runs `pinned` with these environment variables, else None."""
-    ep = get_endpoint(ctl, runtime_id, endpoint)
+    ep = ready_endpoint(ctl, runtime_id, endpoint)
     version = (ep or {}).get("liveVersion")
     if not version:
         return None
@@ -178,7 +196,7 @@ def version_running(ctl, latest, pinned):
 
 
 def point_endpoint(ctl, runtime_id, endpoint, version, timeout_s=600, poll_s=5):
-    if get_endpoint(ctl, runtime_id, endpoint) is None:
+    if ready_endpoint(ctl, runtime_id, endpoint) is None:
         ctl.create_agent_runtime_endpoint(agentRuntimeId=runtime_id, name=endpoint, agentRuntimeVersion=version,
                                           description="eval-harness (build_image.py)")
     else:

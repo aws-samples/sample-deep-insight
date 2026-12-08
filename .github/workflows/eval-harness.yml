@@ -14,7 +14,7 @@ on:
         required: false
         default: ''
       baseline_ref:
-        description: Branch whose managed-agentcore/ is the baseline (manual runs; PRs use their base)
+        description: Branch, tag or full commit SHA whose managed-agentcore/ is the baseline (manual runs; PRs use their base)
         required: false
         default: main
       baseline_session_id:
@@ -135,8 +135,6 @@ jobs:
       # ID, and GitHub does not pass job outputs that contain a masked value.
       baseline_s3_key: ${{ steps.analysis.outputs.baseline_s3_key }}
       candidate_s3_key: ${{ steps.analysis.outputs.candidate_s3_key }}
-      baseline_commit: ${{ steps.baseline_image.outputs.commit }}
-      candidate_commit: ${{ steps.candidate_image.outputs.commit }}
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
@@ -189,13 +187,18 @@ jobs:
             echo "give both baseline_session_id and candidate_session_id, or neither"; exit 1
           fi
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            rev=HEAD^1
+            rev=$(git rev-parse HEAD^1)
           else
-            git fetch --no-tags --depth=1 origin "+refs/heads/$BASELINE_REF:refs/remotes/origin/$BASELINE_REF"
-            rev="origin/$BASELINE_REF"
+            # FETCH_HEAD works for a branch, a tag or a full commit SHA alike.
+            git fetch --no-tags --depth=1 origin "$BASELINE_REF"
+            rev=$(git rev-parse FETCH_HEAD)
           fi
+          # Each side's own commit, recorded in its config.json (the checkout's
+          # git_sha is the merge commit for both).
           echo "BASELINE_REV=$rev" >> "$GITHUB_ENV"
-          echo "baseline: $rev = $(git rev-parse "$rev"), candidate: HEAD = $(git rev-parse HEAD)"
+          echo "BASELINE_COMMIT=$rev" >> "$GITHUB_ENV"
+          echo "CANDIDATE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "baseline: $rev, candidate: $(git rev-parse HEAD)"
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
@@ -238,19 +241,20 @@ jobs:
         run: |
           echo "scenario=$SCENARIO" >> "$GITHUB_OUTPUT"
           mkdir -p logs
+          # Each side's output goes to the job log as it happens (prefixed, so a
+          # timeout or cancellation still leaves it) and to logs/<side>.log.
+          # pipefail makes the function's status that of run_eval.py.
           run_side() {
-            local args=(--scenario "$SCENARIO" --tag "ci/$1" --qualifier "$1" --no-grade --timeout 3000)
+            local args=(--scenario "$SCENARIO" --tag "ci/$1" --qualifier "$1" --no-grade --timeout 3000
+                        --code-commit "$3")
             if [ -n "$2" ]; then args+=(--session-id "$2"); fi
-            python run_eval.py "${args[@]}" > "logs/$1.log" 2>&1
+            python -u run_eval.py "${args[@]}" 2>&1 | tee "logs/$1.log" | sed -u "s/^/[$1] /"
           }
-          run_side baseline "$BASELINE_SESSION_ID" & base_pid=$!
-          run_side candidate "$CANDIDATE_SESSION_ID" & cand_pid=$!
+          run_side baseline "$BASELINE_SESSION_ID" "$BASELINE_COMMIT" & base_pid=$!
+          run_side candidate "$CANDIDATE_SESSION_ID" "$CANDIDATE_COMMIT" & cand_pid=$!
           base_rc=0; cand_rc=0
           wait "$base_pid" || base_rc=$?
           wait "$cand_pid" || cand_rc=$?
-          for side in baseline candidate; do
-            echo "::group::$side"; cat "logs/$side.log"; echo "::endgroup::"
-          done
           for side in baseline candidate; do
             key=$(python -c "import json,glob,sys; f=glob.glob(f'eval_results/ci/{sys.argv[1]}/*/run.json'); print(json.load(open(f[0])).get('session_s3_key','') if f else '')" "$side")
             echo "${side}_s3_key=$key" >> "$GITHUB_OUTPUT"
