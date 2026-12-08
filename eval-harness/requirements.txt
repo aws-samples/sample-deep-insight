@@ -7,5 +7,5 @@ boto3==1.43.108
 python-dotenv==1.2.2
 
 # L0 checks import managed-agentcore/src, so pin the same SDK versions as the runtime
-strands-agents==1.17.0
+strands-agents==1.48.0
 langchain-core==1.4.0
