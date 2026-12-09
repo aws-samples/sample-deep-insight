@@ -87,16 +87,32 @@ def upload_feedback(s3, event, approved, feedback, fallback_bucket):
     return f"s3://{bucket}/{key}"
 
 
-def runtime_config(region, runtime_arn):
-    """The deployed runtime's version and model env, which decide what is being measured."""
+def runtime_config(region, runtime_arn, qualifier="DEFAULT"):
+    """Version, image and model env behind the endpoint being invoked, which decide what is being measured.
+
+    An endpoint other than DEFAULT can point at an older version (eval-harness
+    runs a baseline and a candidate endpoint on one runtime), so the version
+    comes from the endpoint, not from the runtime's latest configuration.
+    """
     runtime_id = runtime_arn.rsplit("/", 1)[-1]
+    out = {"qualifier": qualifier}
     try:
         ctl = boto3.client("bedrock-agentcore-control", region_name=region)
-        r = ctl.get_agent_runtime(agentRuntimeId=runtime_id)
     except Exception as e:
-        return {"error": f"get_agent_runtime failed: {e}"}
+        return {**out, "error": f"control client failed: {e}"}
+    version = None
+    try:
+        version = ctl.get_agent_runtime_endpoint(agentRuntimeId=runtime_id, endpointName=qualifier).get("liveVersion")
+    except Exception as e:
+        # Keep what can still be known: the runtime's latest configuration, flagged as such.
+        out["endpoint_error"] = f"endpoint {qualifier} lookup failed, recorded the runtime's latest version: {e}"
+    try:
+        r = ctl.get_agent_runtime(agentRuntimeId=runtime_id, **({"agentRuntimeVersion": version} if version else {}))
+    except Exception as e:
+        return {**out, "error": f"get_agent_runtime failed: {e}"}
     env = r.get("environmentVariables", {}) or {}
     return {
+        **out,
         "runtime_version": r.get("agentRuntimeVersion"),
         "runtime_image": ((r.get("agentRuntimeArtifact") or {}).get("containerConfiguration") or {}).get("containerUri"),
         "runtime_updated_at": str(r.get("lastUpdatedAt")),
@@ -228,7 +244,8 @@ def run_once(args, scenario_name, scenario, run_dir, clients):
 def _invoke(args, scenario, payload, run_dir, clients, meta, feedback_queue, usage, agent_first, agent_last, calls, start):
     agentcore, s3 = clients
     try:
-        resp = agentcore.invoke_agent_runtime(agentRuntimeArn=args.runtime_arn, qualifier="DEFAULT", payload=json.dumps(payload))
+        resp = agentcore.invoke_agent_runtime(agentRuntimeArn=args.runtime_arn, qualifier=getattr(args, "qualifier", "DEFAULT"),
+                                              payload=json.dumps(payload))
         with open(run_dir / "events.jsonl", "w", encoding="utf-8") as events:
             for line in resp["response"].iter_lines(chunk_size=1):
                 ev = parse_sse(line)
@@ -297,6 +314,9 @@ def _finish(args, scenario, run_dir, s3, meta, usage, agent_first, agent_last, c
     except Exception as e:
         meta["artifact_error"] = f"{type(e).__name__}: {e}"
 
+    if sid:
+        meta["session_s3_key"] = f"{SESSIONS_PREFIX}{sid}/"
+        meta["session_s3_uri"] = f"s3://{args.bucket}/{meta['session_s3_key']}"
     # workflow_complete alone is not proof: the runtime's job_status.json must say Success.
     if sid:
         meta["job_status"] = job_status(run_dir)
@@ -341,6 +361,11 @@ def main():
                     help="if the runtime reports no session_id, grade the newest S3 session (only for a bucket nobody else uses)")
     ap.add_argument("--no-grade", action="store_true",
                     help="run and download only; exit status says whether every run completed (CI grades in a later job)")
+    ap.add_argument("--qualifier", default="DEFAULT",
+                    help="runtime endpoint to invoke (eval-harness CI uses `baseline` and `candidate`)")
+    ap.add_argument("--code-commit",
+                    help="commit whose code the endpoint runs (CI: the baseline's base commit or the PR merge commit); "
+                         "recorded as evaluated_commit next to the checkout's git_sha")
     ap.add_argument("--session-id",
                     help="don't invoke the runtime: download this finished session (one scenario, one repeat)")
     args = ap.parse_args()
@@ -355,13 +380,19 @@ def main():
         ap.error("this is the users' runtime (managed-agentcore/.env RUNTIME_ARN); evals belong on the eval runtime "
                  "(`eval_runtime.py create`). Pass --allow-users-runtime to run here anyway.")
 
-    cfg = {**git_info(), **ci_info(), "runtime_arn": args.runtime_arn, "region": args.region,
-           **runtime_config(args.region, args.runtime_arn)}
+    if args.session_id:
+        # The endpoint may have moved since that session ran; its version then is not known.
+        runtime = {"qualifier": args.qualifier,
+                   "runtime_note": "re-grade of an existing session: the runtime version it ran on is not recorded"}
+    else:
+        runtime = runtime_config(args.region, args.runtime_arn, args.qualifier)
+    cfg = {**git_info(), **ci_info(), "runtime_arn": args.runtime_arn, "region": args.region, **runtime,
+           **({"evaluated_commit": args.code_commit} if args.code_commit else {})}
     if not args.bucket:
         args.bucket = _runtime_bucket(args.region, args.runtime_arn)
     if not args.bucket:
         ap.error("--bucket could not be determined; pass it explicitly")
-    log(f"runtime v{cfg.get('runtime_version')} · git {cfg['git_sha'][:7]}{' (dirty)' if cfg['git_dirty'] else ''} · bucket {args.bucket}")
+    log(f"runtime v{cfg.get('runtime_version')} ({args.qualifier}) · git {cfg['git_sha'][:7]}{' (dirty)' if cfg['git_dirty'] else ''} · bucket {args.bucket}")
     for k, v in cfg.get("models", {}).items():
         log(f"  {k} = {v}")
 

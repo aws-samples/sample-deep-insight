@@ -53,17 +53,67 @@ Limits:
 ```text
 evaluation_needed label (or manual run)
   → analysis job  (environment eval-harness, OIDC, about 15 to 30 minutes)
-       build_image.py: build the checkout's managed-agentcore/ as eval-<commit>
-         in the eval-only ECR repository (skipped if that tag exists) and pin
-         the evaluation Runtime to it
-       run_eval.py --no-grade: upload the scenario data if it changed,
-       invoke the evaluation Runtime once, answer plan reviews,
-       wait for workflow_complete, download the session, check job_status.json
-       → upload the run folder as the `eval-run` artifact
+       build_image.py twice, on the one evaluation Runtime:
+         baseline  = HEAD^1 (base side of the PR merge commit) → endpoint `baseline`
+         candidate = HEAD   (the PR merge commit)              → endpoint `candidate`
+         each: eval-<commit> image in the eval-only ECR repository (skipped if
+         the tag exists), endpoint pinned
+         to a Runtime version running that digest (unchanged if it already is)
+       run_eval.py --no-grade on both endpoints at the same time, same scenario
+         and data: invoke, answer plan reviews, wait for workflow_complete,
+         download the session, check job_status.json
+       → `eval-run` artifact (ci/baseline/<run>, ci/candidate/<run>, logs)
+       → job outputs baseline_s3_key / candidate_s3_key (session keys in the Runtime bucket)
   → grade job     (needs: analysis, no AWS access)
-       download `eval-run` → Rules (grade.py) → Factcheck → LLM Judge → Pairwise
-       → job summary, `eval-scores` artifact, final commit status
+       Rules on the candidate (decides) and on the baseline (comparison)
+       → Factcheck (candidate) → LLM Judge and Pairwise (both sides)
+       → job summary with both columns, `eval-scores` artifact, commit status
 ```
+
+### Baseline and candidate on one Runtime
+
+An AgentCore Runtime keeps numbered versions, and each endpoint serves one
+version (`DEFAULT` follows the latest). So the single evaluation Runtime gets
+two more endpoints, `baseline` and `candidate`, each pinned to a version that
+runs its image, and the two analyses are separate sessions on those endpoints.
+Both use the same scenario, the same uploaded data and the same Runtime
+settings (models, environment variables), so the only difference is the
+code.
+
+- **Baseline** for a pull request is `HEAD^1` of its merge commit, the base
+  branch as it was merged against, so the comparison shows only the pull
+  request's change. A manual run uses `baseline_ref` (default `main`; a branch,
+  a tag or a full commit SHA). The
+  production image (`latest`) is not the baseline: it can lag behind the base
+  branch and would mix in unrelated changes.
+- **Reuse:** an endpoint that already serves the wanted digest with the current
+  settings is left alone, so an unchanged base branch costs no build and no new
+  version (about 3 seconds). A version is created only when the image or the
+  settings differ. The decision is made only on a READY endpoint: one left
+  CREATING or UPDATING by a cancelled run is waited for first, since its
+  `liveVersion` is about to change.
+- **Each side's commit** is recorded as `evaluated_commit` in its
+  `config.json` (the base commit for the baseline, the merge commit for the
+  candidate) and shown in the summary; `git_sha` stays the checkout's commit.
+- **Live logs:** both sides print to the job log while they run, prefixed
+  `[baseline]` / `[candidate]`, and to `logs/<side>.log`, so a timeout or
+  cancellation still leaves their output.
+- **Both must complete.** Pairwise and LLM Judge need both outputs, so
+  `analysis` fails if either side does not complete. Rules on the baseline does
+  not gate: a failing base branch is shown in the summary, not blamed on the
+  pull request.
+- **Cost:** two sessions per evaluation, about twice the model and Fargate cost
+  of one. Reusing a baseline session for an unchanged base commit, scenario and
+  settings would halve it; planned as a follow-up (see Not done yet).
+- **S3 for graders:** only bucket-less keys (`BASELINE_S3_KEY` /
+  `CANDIDATE_S3_KEY`, `deep-insight/fargate_sessions/<session>/`) reach the
+  `grade` job; the bucket name contains the account ID, and GitHub drops job
+  outputs that contain a masked value. Graders that read S3 directly (LLM Judge
+  and Pairwise, once they need more than the downloaded folders) will run with
+  AWS credentials and take the bucket from the evaluation Runtime's
+  `S3_BUCKET_NAME`, never from GitHub.
+- `DEFAULT` ends up on whichever version was created last. CI does not use it;
+  check `eval_runtime.py status` before using the evaluation Runtime by hand.
 
 The two jobs run on separate runners. `needs: analysis` starts `grade` only
 after `analysis` succeeded, and the run folder travels between them as an
@@ -108,29 +158,38 @@ reported as `download_failed`.
   `analysis` runs for `labeled` (our label only), `opened` with the label, and
   manual `workflow_dispatch`; pull requests from forks never reach it.
 - **Manual run inputs:** `scenario` (empty means the `EVAL_SCENARIO`
-  variable), `session_id` (download and grade an existing session without a
-  new analysis or build) and `build_image` (default true; false evaluates the
-  image the Runtime already has). A re-grade does not change the commit
+  variable), `baseline_ref` (default `main`), `baseline_session_id` and
+  `candidate_session_id` (re-download and grade two existing sessions without
+  a build or analysis; both or neither) and `build_image` (default true; false
+  uses the endpoints as they are). A re-grade does not change the commit
   status, since it does not evaluate the commit; its duration and cost show as
   unknown.
-- **`build_image.py --rev HEAD`**: the revision resolves to one commit (for a
-  pull request, its merge commit), which gives both the tag
-  `eval-<first 12 characters>` and the source. Images go to the eval-only ECR
-  repository `deep-insight-eval-runtime`. If it has the tag, no build.
-  Otherwise `git archive` of `managed-agentcore/` at that commit goes to
+- **`build_image.py --rev <git revision> --endpoint <name>`**: the revision
+  resolves to one commit, which gives both the tag `eval-<first 12
+  characters>` and the source. Images go to the eval-only ECR repository
+  `deep-insight-eval-runtime`. If it has the tag, no build. Otherwise `git
+  archive` of `managed-agentcore/` at that commit goes to
   `s3://<Runtime bucket>/eval-harness/image-sources/<tag>.zip` and the
   `deep-insight-eval-image-builder` CodeBuild project builds and pushes it
   (about 2 minutes). A build still running after 25 minutes is stopped. Once
-  the evaluation Runtime is READY (a cancelled run can leave it UPDATING), it
-  is updated to the image pinned by digest, unless it already runs that
-  digest. It refuses the users' Runtime. A failed build is reported as "Image
-  build failed".
+  the evaluation Runtime is READY (a cancelled run can leave it UPDATING), the
+  endpoint is pointed at a version running the image pinned by digest, as
+  described above. It refuses the users' Runtime. A failed build is reported
+  as "Image build failed".
 - **Not evaluated: `managed-agentcore/fargate-runtime/`.** Only the AgentCore
-  Runtime image is rebuilt. Both Runtimes start code-executor tasks from the
-  same deployed ECS task definition, so a pull request's Fargate changes do
-  not run here. The `analysis` job adds a warning (annotation and job summary)
-  when a pull request touches that folder. Evaluating them would need a
-  per-evaluation Fargate image and task definition.
+  Runtime images are rebuilt. Both endpoints (and the users' Runtime) start
+  code-executor tasks from the same deployed ECS task definition, so a pull
+  request's Fargate changes do not run here. The `analysis` job adds a warning
+  (annotation and job summary) when a pull request touches that folder.
+  Evaluating them would need a per-evaluation Fargate image and task
+  definition.
+- **`run_eval.py --qualifier <endpoint>`** invokes that endpoint and records
+  the endpoint's own version, image and models in `config.json` (not the
+  Runtime's latest; if the endpoint lookup fails, the latest is recorded with
+  an `endpoint_error`), and the session's S3 key and URI in `run.json` (CI
+  passes only the key, since the bucket name contains the account ID).
+  `--code-commit` adds `evaluated_commit`. A re-grade (`--session-id`) records
+  no runtime version, since the endpoint may have moved since the session ran.
 - **`run_eval.py`**
   - `--no-grade`: run and download only. The exit status is 0 only if every
     run completed (see above) and downloaded at least one file.
@@ -155,8 +214,8 @@ reported as `download_failed`.
   `::add-mask::` right after the AWS login, and `ci_scrub.py` replaces it with
   `<aws-account-id>` in the run folder's text files before the upload.
   Internal copies (S3, CloudWatch, local runs) keep the real values.
-- **Timeouts:** `analysis` 90 minutes (build step 30, `run_eval.py --timeout
-  3000`), `grade` 15 minutes.
+- **Timeouts:** `analysis` 120 minutes (two build steps of 30, `run_eval.py
+  --timeout 3000`), `grade` 15 minutes.
 
 ### Configuration
 
@@ -218,6 +277,9 @@ execution role).
 
 ### Not done yet
 
+- Reusing a baseline session: look up an earlier baseline run of the same base
+  commit, scenario and Runtime settings and grade it instead of running it
+  again.
 - Source zips are not cleaned up: each built commit leaves one in S3 (ECR
   expires images beyond the newest 100).
 - Evaluating `managed-agentcore/fargate-runtime/` changes (see above).

@@ -13,12 +13,20 @@ on:
         description: Scenario from eval-harness/config/scenarios.yaml (empty = EVAL_SCENARIO variable)
         required: false
         default: ''
-      session_id:
-        description: Grade an existing session instead of running a new analysis (optional)
+      baseline_ref:
+        description: Branch, tag or full commit SHA whose managed-agentcore/ is the baseline (manual runs; PRs use their base)
+        required: false
+        default: main
+      baseline_session_id:
+        description: Re-grade an existing baseline session (give both session IDs, or neither)
+        required: false
+        default: ''
+      candidate_session_id:
+        description: Re-grade an existing candidate session (give both session IDs, or neither)
         required: false
         default: ''
       build_image:
-        description: Build this ref's managed-agentcore/ and set it on the evaluation Runtime first
+        description: Build baseline and candidate images and point the endpoints at them first
         type: boolean
         required: false
         default: true
@@ -92,7 +100,7 @@ jobs:
     steps:
       - name: Set queued status
         # A re-grade of an existing session does not evaluate this commit.
-        if: inputs.session_id == ''
+        if: inputs.candidate_session_id == ''
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -104,16 +112,16 @@ jobs:
             -f description="Queued for the evaluation Runtime." -f target_url="$RUN_URL"
 
   analysis:
-    name: Build image and run analysis on the evaluation Runtime
+    name: Build images and run baseline and candidate on the evaluation Runtime
     needs: queued
     runs-on: ubuntu-latest
-    # Build step up to 30 minutes plus the analysis (run_eval.py --timeout 3000,
-    # jungle_market about 25 minutes, jungle_market_simple about 13).
-    timeout-minutes: 90
+    # Two build steps of up to 30 minutes each plus the analyses (run_eval.py
+    # --timeout 3000; jungle_market about 25 minutes, jungle_market_simple 13).
+    timeout-minutes: 120
     # Approval, allowed refs, and the AWS role/Runtime ARNs (secrets) live here.
     environment: eval-harness
-    # One evaluation Runtime: image update plus analysis, one PR at a time, so a
-    # PR never runs on another PR's image.
+    # One evaluation Runtime: image updates plus both analyses, one PR at a time,
+    # so a PR never runs on another PR's images.
     concurrency:
       group: eval-harness-runtime
       cancel-in-progress: false
@@ -123,6 +131,10 @@ jobs:
       statuses: write
     outputs:
       scenario: ${{ steps.analysis.outputs.scenario }}
+      # S3 keys without the bucket: the bucket name contains the (masked) account
+      # ID, and GitHub does not pass job outputs that contain a masked value.
+      baseline_s3_key: ${{ steps.analysis.outputs.baseline_s3_key }}
+      candidate_s3_key: ${{ steps.analysis.outputs.candidate_s3_key }}
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
@@ -133,8 +145,10 @@ jobs:
       # this public repository's logs.
       EVAL_RUNTIME_ARN: ${{ secrets.EVAL_RUNTIME_ARN }}
       SCENARIO: ${{ inputs.scenario || vars.EVAL_SCENARIO || 'jungle_market_simple' }}
-      SESSION_ID: ${{ inputs.session_id }}
-      # Labeled PRs always build; a manual run can skip it to evaluate the current image.
+      BASELINE_SESSION_ID: ${{ inputs.baseline_session_id }}
+      CANDIDATE_SESSION_ID: ${{ inputs.candidate_session_id }}
+      BASELINE_REF: ${{ inputs.baseline_ref || 'main' }}
+      # Labeled PRs always build; a manual run can skip it to use the endpoints as they are.
       BUILD_IMAGE: ${{ github.event_name != 'workflow_dispatch' || inputs.build_image }}
     defaults:
       run:
@@ -142,7 +156,7 @@ jobs:
         working-directory: eval-harness
     steps:
       - name: Set pending status
-        if: env.SESSION_ID == ''
+        if: env.CANDIDATE_SESSION_ID == ''
         working-directory: .
         run: |
           gh api "repos/$REPO/statuses/$SHA" \
@@ -167,6 +181,24 @@ jobs:
             echo "::warning title=Not evaluated::$msg"
             { echo "> [!WARNING]"; echo "> $msg"; echo ">"; echo "> Changed: $(echo $changed | tr '\n' ' ')"; } >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Choose the baseline revision
+        run: |
+          if [ -n "$BASELINE_SESSION_ID$CANDIDATE_SESSION_ID" ] && { [ -z "$BASELINE_SESSION_ID" ] || [ -z "$CANDIDATE_SESSION_ID" ]; }; then
+            echo "give both baseline_session_id and candidate_session_id, or neither"; exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            rev=$(git rev-parse HEAD^1)
+          else
+            # FETCH_HEAD works for a branch, a tag or a full commit SHA alike.
+            git fetch --no-tags --depth=1 origin "$BASELINE_REF"
+            rev=$(git rev-parse FETCH_HEAD)
+          fi
+          # Each side's own commit, recorded in its config.json (the checkout's
+          # git_sha is the merge commit for both).
+          echo "BASELINE_REV=$rev" >> "$GITHUB_ENV"
+          echo "BASELINE_COMMIT=$rev" >> "$GITHUB_ENV"
+          echo "CANDIDATE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "baseline: $rev, candidate: $(git rev-parse HEAD)"
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
@@ -188,45 +220,74 @@ jobs:
           account=$(aws sts get-caller-identity --query Account --output text)
           echo "::add-mask::$account"
           echo "ACCOUNT_ID=$account" >> "$GITHUB_ENV"
-      # The checkout is the PR's merge commit (or the dispatched ref). Its
-      # managed-agentcore/ becomes eval-<commit> in the eval-only ECR
-      # repository (the build role cannot push anywhere else), and the
-      # evaluation Runtime is pinned to that digest. Skipped when re-grading.
-      - name: Build image and set it on the evaluation Runtime
-        id: image
-        if: env.SESSION_ID == '' && env.BUILD_IMAGE == 'true'
+      # One evaluation Runtime, two endpoints. Each side's managed-agentcore/
+      # becomes eval-<commit> in the eval-only ECR repository (the build role
+      # cannot push anywhere else) and its endpoint is pinned to a Runtime
+      # version running that digest. An unchanged base reuses its image and
+      # version. Skipped when re-grading.
+      - name: Build the baseline image (base side) for the baseline endpoint
+        id: baseline_image
+        if: env.CANDIDATE_SESSION_ID == '' && env.BUILD_IMAGE == 'true'
         timeout-minutes: 30
-        run: python build_image.py --rev HEAD
-      - name: Run analysis and download the session
+        run: python build_image.py --rev "$BASELINE_REV" --endpoint baseline
+      - name: Build the candidate image (this PR) for the candidate endpoint
+        id: candidate_image
+        if: env.CANDIDATE_SESSION_ID == '' && env.BUILD_IMAGE == 'true'
+        timeout-minutes: 30
+        run: python build_image.py --rev HEAD --endpoint candidate
+      # Same scenario, same uploaded data, two sessions at the same time.
+      - name: Run baseline and candidate, download both sessions
         id: analysis
         run: |
           echo "scenario=$SCENARIO" >> "$GITHUB_OUTPUT"
-          args=(--scenario "$SCENARIO" --tag ci --no-grade --timeout 3000)
-          if [ -n "$SESSION_ID" ]; then args+=(--session-id "$SESSION_ID"); fi
-          python run_eval.py "${args[@]}"
+          mkdir -p logs
+          # Each side's output goes to the job log as it happens (prefixed, so a
+          # timeout or cancellation still leaves it) and to logs/<side>.log.
+          # pipefail makes the function's status that of run_eval.py.
+          run_side() {
+            local args=(--scenario "$SCENARIO" --tag "ci/$1" --qualifier "$1" --no-grade --timeout 3000
+                        --code-commit "$3")
+            if [ -n "$2" ]; then args+=(--session-id "$2"); fi
+            python -u run_eval.py "${args[@]}" 2>&1 | tee "logs/$1.log" | sed -u "s/^/[$1] /"
+          }
+          run_side baseline "$BASELINE_SESSION_ID" "$BASELINE_COMMIT" & base_pid=$!
+          run_side candidate "$CANDIDATE_SESSION_ID" "$CANDIDATE_COMMIT" & cand_pid=$!
+          base_rc=0; cand_rc=0
+          wait "$base_pid" || base_rc=$?
+          wait "$cand_pid" || cand_rc=$?
+          for side in baseline candidate; do
+            key=$(python -c "import json,glob,sys; f=glob.glob(f'eval_results/ci/{sys.argv[1]}/*/run.json'); print(json.load(open(f[0])).get('session_s3_key','') if f else '')" "$side")
+            echo "${side}_s3_key=$key" >> "$GITHUB_OUTPUT"
+            echo "$side session: ${key:-none}"
+          done
+          echo "baseline exit $base_rc, candidate exit $cand_rc"
+          [ "$base_rc" -eq 0 ] && [ "$cand_rc" -eq 0 ]
       # Artifacts are public too: replace the account ID in the run folder's text
       # files (config.json, run.json, events.jsonl, ...) before uploading.
       - name: Remove the AWS account ID from the run folder
         if: always() && env.ACCOUNT_ID != ''
-        run: python ci_scrub.py eval_results/ci --account "$ACCOUNT_ID"
+        # logs/ holds run_eval.py's output for each side, which prints the bucket.
+        run: python ci_scrub.py eval_results/ci logs --account "$ACCOUNT_ID"
       - name: Upload the run folder
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: eval-run
-          path: eval-harness/eval_results/ci/
+          path: |
+            eval-harness/eval_results/ci/
+            eval-harness/logs/
           if-no-files-found: warn
           retention-days: 14
       - name: Set failure status
-        if: (failure() || cancelled()) && env.SESSION_ID == ''
+        if: (failure() || cancelled()) && env.CANDIDATE_SESSION_ID == ''
         working-directory: .
         env:
           JOB_STATUS: ${{ job.status }}
-          BUILD_OUTCOME: ${{ steps.image.outcome }}
+          BUILD_FAILED: ${{ steps.baseline_image.outcome == 'failure' || steps.candidate_image.outcome == 'failure' }}
         run: |
           if [ "$JOB_STATUS" = cancelled ]; then state=error; desc="Analysis was cancelled."
-          elif [ "$BUILD_OUTCOME" = failure ]; then state=failure; desc="Image build failed; the analysis did not run."
-          else state=failure; desc="Analysis did not complete on the evaluation Runtime."; fi
+          elif [ "$BUILD_FAILED" = true ]; then state=failure; desc="Image build failed; the analyses did not run."
+          else state=failure; desc="Baseline or candidate analysis did not complete on the evaluation Runtime."; fi
           gh api "repos/$REPO/statuses/$SHA" \
             -f state="$state" -f context="$STATUS_CONTEXT" \
             -f description="$desc" -f target_url="$RUN_URL"
@@ -245,6 +306,10 @@ jobs:
       SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       SCENARIO: ${{ needs.analysis.outputs.scenario }}
+      # Where each side's session lives in the evaluation Runtime's bucket, for
+      # graders that read S3 directly (they get the bucket from AWS, not GitHub).
+      BASELINE_S3_KEY: ${{ needs.analysis.outputs.baseline_s3_key }}
+      CANDIDATE_S3_KEY: ${{ needs.analysis.outputs.candidate_s3_key }}
     defaults:
       run:
         shell: bash
@@ -260,35 +325,44 @@ jobs:
           cache-dependency-path: eval-harness/requirements.txt
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
+      # The artifact holds eval_results/ci/ and logs/ relative to eval-harness/
+      # (upload-artifact keeps paths from the common parent of what it uploads).
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: eval-run
-          path: eval-harness/eval_results/ci/
-      - name: Locate the run folder
+          path: eval-harness/
+      - name: Locate the run folders
         run: |
-          dirs=(eval_results/ci/*/)
-          if [ "${#dirs[@]}" -ne 1 ] || [ ! -d "${dirs[0]}" ]; then
-            echo "expected exactly one run folder, found: ${dirs[*]}"; exit 1
-          fi
-          echo "RUN_DIR=${dirs[0]%/}" >> "$GITHUB_ENV"
+          for side in baseline candidate; do
+            dirs=(eval_results/ci/$side/*/)
+            if [ "${#dirs[@]}" -ne 1 ] || [ ! -d "${dirs[0]}" ]; then
+              echo "expected exactly one $side run folder, found: ${dirs[*]}"; exit 1
+            fi
+            echo "${side^^}_DIR=${dirs[0]%/}" >> "$GITHUB_ENV"
+          done
           mkdir -p results
-      # No AWS access in this job. Factcheck, LLM Judge and Pairwise are still
-      # entry points; LLM Judge and Pairwise will need Bedrock and S3 later.
-      - name: Rules
+      # No AWS access in this job. Rules on the candidate decides the result;
+      # Rules on the baseline is for comparison only. LLM Judge and Pairwise get
+      # both sides (folders here, S3 keys in BASELINE_S3_KEY / CANDIDATE_S3_KEY) and are
+      # still entry points; they will need Bedrock and S3 later.
+      - name: Rules (candidate)
         timeout-minutes: 2
-        run: python grade.py "$RUN_DIR" --scenario "$SCENARIO" | tee results/rules.log
+        run: python grade.py "$CANDIDATE_DIR" --scenario "$SCENARIO" | tee results/rules-candidate.log
+      - name: Rules (baseline, for comparison)
+        timeout-minutes: 2
+        run: python grade.py "$BASELINE_DIR" --scenario "$SCENARIO" | tee results/rules-baseline.log || echo "baseline did not pass the rules; not gating"
       - name: Factcheck
         timeout-minutes: 1
-        run: python graders/factcheck.py "$RUN_DIR" | tee results/factcheck.log
+        run: python graders/factcheck.py "$CANDIDATE_DIR" | tee results/factcheck.log
       - name: LLM Judge
         timeout-minutes: 1
-        run: python graders/judge.py "$RUN_DIR" | tee results/judge.log
+        run: python graders/judge.py --candidate "$CANDIDATE_DIR" --baseline "$BASELINE_DIR" | tee results/judge.log
       - name: Pairwise
         timeout-minutes: 1
-        run: python graders/pairwise.py "$RUN_DIR" | tee results/pairwise.log
+        run: python graders/pairwise.py --candidate "$CANDIDATE_DIR" --baseline "$BASELINE_DIR" | tee results/pairwise.log
       - name: Summary
-        if: always() && env.RUN_DIR != ''
-        run: python ci_summary.py "$RUN_DIR" >> "$GITHUB_STEP_SUMMARY"
+        if: always() && env.CANDIDATE_DIR != ''
+        run: python ci_summary.py "$BASELINE_DIR" "$CANDIDATE_DIR" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload scores and logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -296,12 +370,12 @@ jobs:
           name: eval-scores
           path: |
             eval-harness/results/*.log
-            eval-harness/eval_results/ci/*/scores.json
+            eval-harness/eval_results/ci/*/*/scores.json
           if-no-files-found: warn
           retention-days: 14
       - name: Set final status
         # A re-grade of an existing session does not evaluate this commit.
-        if: always() && inputs.session_id == ''
+        if: always() && inputs.candidate_session_id == ''
         working-directory: .
         env:
           JOB_STATUS: ${{ job.status }}
@@ -323,7 +397,7 @@ jobs:
     name: Report a cancelled evaluation
     needs: [queued, analysis, grade]
     if: >-
-      always() && needs.queued.result == 'success' && inputs.session_id == '' &&
+      always() && needs.queued.result == 'success' && inputs.candidate_session_id == '' &&
       (needs.analysis.result == 'cancelled' || needs.grade.result == 'cancelled')
     runs-on: ubuntu-latest
     timeout-minutes: 2

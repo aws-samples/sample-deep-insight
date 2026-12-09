@@ -1,14 +1,24 @@
 """LLM Judge evaluation entry point; evaluation logic will be added later.
 
-    python graders/judge.py <run_dir>
+    python graders/judge.py --candidate <run_dir> --baseline <run_dir>
+
+Both runs come from the same scenario and input: the candidate on the pull
+request's image, the baseline on its base. BASELINE_S3_KEY / CANDIDATE_S3_KEY hold
+the S3 session keys in the evaluation Runtime's bucket in eval-harness CI.
 """
-import sys
+import argparse
+import os
 
 
-def main(argv):
-    run_dir = argv[1] if len(argv) > 1 else "(no run folder)"
-    print(f"Hello World - LLM Judge (graders/judge.py) for {run_dir}")
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--candidate", required=True)
+    ap.add_argument("--baseline", required=True)
+    args = ap.parse_args()
+    print(f"Hello World - LLM Judge (graders/judge.py)")
+    print(f"  candidate {args.candidate} ({os.environ.get('CANDIDATE_S3_KEY') or 'no S3 key'})")
+    print(f"  baseline  {args.baseline} ({os.environ.get('BASELINE_S3_KEY') or 'no S3 key'})")
 
 
 if __name__ == "__main__":
-    main(sys.argv)
+    main()
