@@ -9,15 +9,16 @@ Deep Insight의 자동 채점표입니다. 코드, 프롬프트, 모델을 바�
 2. **무엇이 얼마나 좋아지거나 나빠졌는가?** → 변경 전후 비교표
 
 이 버전은 규칙으로만 채점합니다. 모델 호출이 없으므로 채점 비용도 없습니다.
-[Eval harness GitHub Actions](CI.md)는 `evaluation_needed` 라벨이 붙은 PR에서
-GitHub runner로 규칙 검사 → Factcheck → LLM Judge → Pairwise를 별도 step으로
-순차 실행합니다. 라벨을 붙일 때와 라벨이 붙은 채로 PR이 열릴 때만 실행됩니다.
+[Eval harness GitHub Actions](CI.md)는 PR에 `evaluation_needed` 라벨(smoke: 한쪽당 세션 1개)이나
+`evaluation_compare` 라벨(한쪽당 세션 3개와 비교표)을 붙일 때, 또는 라벨이 붙은 채로 PR이 열릴 때만 실행됩니다.
 이후 새 커밋이 올라오면 평가는 다시 돌지 않고, 새 커밋을 "평가 전"(대기)으로 표시한 뒤
 라벨을 뗍니다. 라벨을 다시 붙이면 새 커밋을 평가합니다. 브랜치 push에서는 실행되지 않습니다.
 `analysis` job이 PR의 `managed-agentcore/`와 그 base를 각각 이미지로 빌드해 평가용 Runtime의
 `candidate`, `baseline` endpoint에 올리고(`build_image.py`), GitHub OIDC로 같은 시나리오를
-두 endpoint에서 동시에 실행합니다(`run_eval.py --no-grade`). 이어서 `grade` job이 내려받은
-두 세션으로 규칙 검사(`grade.py`) → Factcheck → LLM Judge → Pairwise를 실행합니다. Factcheck, LLM Judge, Pairwise는
+두 endpoint에서 실행합니다(`ci_runs.py` → `run_eval.py --no-grade`). 세션마다 Runtime 버킷의
+`eval-harness/runs/` 아래에 복사본을 남깁니다. 이어서 `grade` job이 규칙 검사(`grade.py`) → Factcheck →
+LLM Judge → Pairwise와 `compare.py`를 실행하고, 명백한 고장(실행 미완료, 필수 산출물 누락, 깨진 `[n]`)일 때만
+실패로 처리합니다. 세션 하나는 실행마다 흔들림이 커서 점수로 판정하지 않습니다. Factcheck, LLM Judge, Pairwise는
 아직 진입점만 있습니다. 설정과 자세한 내용은 [CI.md](CI.md)에 있습니다.
 
 ## 구성
