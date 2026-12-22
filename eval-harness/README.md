@@ -10,16 +10,21 @@ better":
 2. **What got better or worse, and by how much?** → before/after table
 
 This version grades with rules only: no model calls, so grading is free.
-The [Eval harness GitHub Actions workflow](CI.md) runs when the
-`evaluation_needed` label is added to a pull request (or a pull request is
-opened with it). New commits are marked as not evaluated and the label is
-removed; adding it again evaluates them. An `analysis` job builds the pull
-request's `managed-agentcore/` and its base into two endpoints of the
-evaluation Runtime (`build_image.py`, `candidate` and `baseline`) and runs the
-same scenario on both through GitHub OIDC (`run_eval.py --no-grade`), and a
-`grade` job then runs Rules (`grade.py`) → Factcheck → LLM Judge → Pairwise on
-the downloaded session. Factcheck, LLM Judge and Pairwise are still entry
-points. Setup and details: [CI.md](CI.md).
+The [Eval harness GitHub Actions workflow](CI.md) runs when a pull request
+gets the `evaluation_needed` label (smoke: one session per side) or the
+`evaluation_compare` label (three sessions per side and a comparison table),
+or is opened with one. New commits are marked as not evaluated and the labels
+are removed; adding one again evaluates them. An `analysis` job builds the
+pull request's `managed-agentcore/` and its base into two endpoints of the
+evaluation Runtime (`build_image.py`, `candidate` and `baseline`), runs the
+same scenario on both through GitHub OIDC (`ci_runs.py` → `run_eval.py
+--no-grade`) and keeps a copy of each session under `eval-harness/runs/` in
+the Runtime's bucket. A `grade` job then runs Rules (`grade.py`) → Factcheck →
+LLM Judge → Pairwise and `compare.py`, and fails only on hard failures (a run
+that did not complete, missing artifacts, broken `[n]` references): one
+session varies too much from run to run to judge by its scores. Factcheck,
+LLM Judge and Pairwise are still entry points. Setup and details:
+[CI.md](CI.md).
 
 ## What it is
 

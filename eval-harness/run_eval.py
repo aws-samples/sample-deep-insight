@@ -21,6 +21,14 @@ Usage:
     python run_eval.py --scenario jungle_market_simple --tag ci --no-grade
     # download an existing session again without invoking the runtime
     python run_eval.py --scenario jungle_market_simple --tag ci --no-grade --session-id <id>
+    # also keep a copy under an eval-only prefix of the same bucket (CI: ci_runs.py)
+    python run_eval.py ... --archive-key eval-harness/runs/20261201-011023-pr178/candidate/1/
+
+--archive-key copies the session (S3 to S3, no download) to <key>session/ and
+puts run.json, config.json, usage.json and events.jsonl next to it. The
+runtime and the Fargate code executor always write to
+deep-insight/fargate_sessions/<session_id>/, which also holds the users'
+sessions; the copy keeps each evaluation in one place. The original stays.
 
 A run counts as completed only when the stream ends with workflow_complete
 carrying a session_id AND that session's output/job_status.json says Success
@@ -34,6 +42,7 @@ The invoke and feedback logic mirrors managed-agentcore/02_invoke_agentcore_runt
 which can't be imported (it parses CLI args and loads .env at import time).
 """
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -56,6 +65,10 @@ sys.path.insert(0, str(HERE))
 from grade import grade_run, load_scenario  # noqa: E402
 
 SESSIONS_PREFIX = "deep-insight/fargate_sessions/"
+# A session has a few hundred small objects; one request each is latency-bound,
+# so downloads and copies run this many at a time (boto3 clients are thread-safe).
+S3_WORKERS = 16
+COPY_OBJECT_MAX = 5 * 1024 ** 3  # CopyObject's limit; larger objects use the managed multipart copy
 
 
 def log(msg):
@@ -139,19 +152,32 @@ def find_session(s3, bucket, since):
     return newest[0] if newest else None
 
 
-def download_session(s3, bucket, session_id, dest):
-    """Mirror the session folder; files under its artifacts/ land in dest/artifacts/."""
+def session_objects(s3, bucket, session_id):
+    """(key, path relative to the session folder, size) for every object of the session."""
     prefix = f"{SESSIONS_PREFIX}{session_id}/"
-    n = 0
+    out = []
     for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
         for obj in page.get("Contents", []):
             rel = obj["Key"][len(prefix):]
-            if not rel or rel.endswith("/"):
-                continue
-            target = dest / "s3" / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            s3.download_file(bucket, obj["Key"], str(target))
-            n += 1
+            if rel and not rel.endswith("/"):
+                out.append((obj["Key"], rel, obj.get("Size", 0)))
+    return out
+
+
+def in_parallel(fn, items):
+    """fn(item) for every item, S3_WORKERS at a time; the first error is raised after all finish."""
+    with concurrent.futures.ThreadPoolExecutor(S3_WORKERS) as pool:
+        for f in [pool.submit(fn, item) for item in items]:
+            f.result()
+    return len(items)
+
+
+def download_session(s3, bucket, session_id, dest):
+    """Mirror the session folder; files under its artifacts/ land in dest/artifacts/."""
+    objects = session_objects(s3, bucket, session_id)
+    for _, rel, _ in objects:
+        (dest / "s3" / rel).parent.mkdir(parents=True, exist_ok=True)
+    n = in_parallel(lambda o: s3.download_file(bucket, o[0], str(dest / "s3" / o[1])), objects)
     src = dest / "s3" / "artifacts"
     if src.is_dir():
         (dest / "artifacts").symlink_to(Path("s3") / "artifacts", target_is_directory=True)
@@ -186,6 +212,31 @@ def same_object(s3, bucket, key, path):
     except ClientError:
         return False
     return etag == hashlib.md5(path.read_bytes()).hexdigest()
+
+
+ARCHIVE_FILES = ("run.json", "config.json", "usage.json", "events.jsonl")
+
+
+def archive(s3, bucket, session_id, run_dir, key):
+    """Copy the session to <key>session/ and the run's own files to <key>; returns the number of objects."""
+    if not key.endswith("/"):
+        key += "/"
+
+    def copy(obj):
+        src_key, rel, size = obj
+        source = {"Bucket": bucket, "Key": src_key}
+        if size < COPY_OBJECT_MAX:
+            s3.copy_object(CopySource=source, Bucket=bucket, Key=f"{key}session/{rel}")
+        else:
+            s3.copy(source, bucket, f"{key}session/{rel}")
+
+    n = in_parallel(copy, session_objects(s3, bucket, session_id))
+    for name in ARCHIVE_FILES:
+        path = Path(run_dir) / name
+        if path.is_file():
+            s3.upload_file(str(path), bucket, key + name)
+            n += 1
+    return n
 
 
 def job_status(run_dir):
@@ -368,9 +419,14 @@ def main():
                          "recorded as evaluated_commit next to the checkout's git_sha")
     ap.add_argument("--session-id",
                     help="don't invoke the runtime: download this finished session (one scenario, one repeat)")
+    ap.add_argument("--archive-key",
+                    help="S3 key prefix (same bucket) that gets a copy of the session and the run files; "
+                         "one scenario, one repeat (CI: eval-harness/runs/<run>/<side>/<i>/)")
     args = ap.parse_args()
     if args.session_id and (len(args.scenario) != 1 or args.repeat != 1):
         ap.error("--session-id takes exactly one --scenario and --repeat 1")
+    if args.archive_key and (len(args.scenario) != 1 or args.repeat != 1):
+        ap.error("--archive-key takes exactly one --scenario and --repeat 1")
     scenarios = {name: load_scenario(name) for name in args.scenario}
     if (refused := refuse_test_split(scenarios, args.allow_test)):
         ap.error(refused)
@@ -411,6 +467,8 @@ def main():
             log(f"{name} run {i} ({i - args.first_repeat + 1}/{args.repeat}) → {run_dir.relative_to(HERE)}")
             meta, s = run_once(args, name, scenario, run_dir, (agentcore, s3))
             (run_dir / "config.json").write_text(json.dumps({**cfg, "bucket": args.bucket, "scenario": name}, indent=2, ensure_ascii=False), encoding="utf-8")
+            if args.archive_key and meta.get("session_id"):
+                keep_copy(s3, args.bucket, meta, run_dir, args.archive_key)
             if s is None:  # --no-grade
                 ok = meta["status"] == "completed" and meta.get("artifact_files", 0) > 0
                 failures += not ok
@@ -428,6 +486,21 @@ def main():
                 + (f" · {meta['error']}" if meta.get("error") else "")
                 + (f" · ⚠ {meta['warning']}" if meta.get("warning") else ""))
     return 1 if failures else 0
+
+
+def keep_copy(s3, bucket, meta, run_dir, key):
+    """Archive the run (see archive()); a failed copy is recorded, it does not fail the run."""
+    key = key if key.endswith("/") else key + "/"
+    meta["archive_s3_key"] = key
+    (run_dir / "run.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    try:
+        n = archive(s3, bucket, meta["session_id"], run_dir, key)
+        log(f"  copied to s3://{bucket}/{key} ({n} objects)")
+    except Exception as e:
+        meta.pop("archive_s3_key")
+        meta["archive_error"] = f"{type(e).__name__}: {e}"
+        (run_dir / "run.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        log(f"  copy to s3://{bucket}/{key} failed: {meta['archive_error']}")
 
 
 def _runtime_bucket(region, runtime_arn):

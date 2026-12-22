@@ -313,3 +313,29 @@ def test_runtime_config_keeps_the_version_when_the_endpoint_lookup_fails(monkeyp
     cfg = run_eval.runtime_config("us-west-2", "arn:x/rt-1", "baseline")
     assert cfg["runtime_version"] == version and cfg["models"] == {"PLANNER_MODEL_ID": "m1"}
     assert ("endpoint_error" in cfg) == fails
+
+
+def test_archive_copies_the_session_and_run_files(tmp_path):
+    """--archive-key: the session goes S3-to-S3 to <key>session/, the run's files next to it; the original stays."""
+    meta, _, s3, _, run_dir = run(tmp_path, "jungle_market_simple", n_reviews=1, no_grade=True)
+    (run_dir / "config.json").write_text("{}")
+    copies = []
+    s3.copy_object = lambda CopySource, Bucket, Key: copies.append((CopySource["Key"], Bucket, Key))
+    key = "eval-harness/runs/20261201-011023-pr178/candidate/1/"
+    run_eval.keep_copy(s3, "bucket-x", meta, run_dir, key)
+    assert copies and all(b == "bucket-x" and k.startswith(key + "session/") for _, b, k in copies)
+    assert (f"{run_eval.SESSIONS_PREFIX}sess-1/output/job_status.json", "bucket-x", key + "session/output/job_status.json") in copies
+    uploaded = {k for _, _, k in s3.uploads if k.startswith(key)}
+    assert {key + "run.json", key + "config.json", key + "usage.json", key + "events.jsonl"} <= uploaded
+    assert json.loads((run_dir / "run.json").read_text())["archive_s3_key"] == key
+
+
+def test_failed_archive_is_recorded_not_raised(tmp_path):
+    meta, _, s3, _, run_dir = run(tmp_path, "jungle_market_simple", n_reviews=1, no_grade=True)
+
+    def denied(*a, **k):
+        raise ClientError({"Error": {"Code": "AccessDenied"}}, "CopyObject")
+    s3.copy_object = denied
+    run_eval.keep_copy(s3, "bucket-x", meta, run_dir, "eval-harness/runs/x/baseline/1")
+    saved = json.loads((run_dir / "run.json").read_text())
+    assert "archive_s3_key" not in saved and "AccessDenied" in saved["archive_error"]

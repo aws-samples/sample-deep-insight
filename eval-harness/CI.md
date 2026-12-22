@@ -4,10 +4,22 @@
 
 ### When it runs
 
-The evaluation runs only for a pull request labeled `evaluation_needed`:
+The evaluation runs only for a pull request with one of two labels:
 
-- when the label is added to an open pull request, or
-- when a pull request is opened with the label.
+| Label | Sessions per side | Result |
+|---|---|---|
+| `evaluation_needed` (smoke) | 1 | fails only on hard failures (below) |
+| `evaluation_compare` | `EVAL_COMPARE_REPEAT`, default 3 | the compare.py table; does not fail on scores |
+
+It starts when the label is added to an open pull request, or when a pull
+request is opened with it.
+
+Why two: one session varies from run to run. In #179 the same
+`managed-agentcore/` (same tree hash) cost $2.08 on one side and $7.33 on the
+other, 11.6 against 19.0 minutes. One session per side can show that
+something is broken, not that the pull request made the results better or
+worse; that needs several sessions per side and intervals (`compare.py`,
+which flags a change only with at least 5 a side).
 
 The full evaluation takes about 30 minutes, and the evaluation Runtime shares
 Fargate and Bedrock quotas with the Runtime that serves users, so it runs only
@@ -26,8 +38,8 @@ re-running the evaluation:
    the new commit ("Not evaluated yet. Add the evaluation_needed label to
    evaluate this commit."). The pull request then shows "Some checks haven't
    completed yet" instead of green.
-2. Remove the `evaluation_needed` label. Adding it again evaluates the new
-   commit.
+2. Remove the `evaluation_needed` and `evaluation_compare` labels. Adding one
+   again evaluates the new commit.
 
 The evaluation job sets the same status to pending when it starts, and to
 success, failure or error (cancelled) when it ends.
@@ -51,23 +63,25 @@ Limits:
 ### Full evaluation
 
 ```text
-evaluation_needed label (or manual run)
-  → analysis job  (environment eval-harness, OIDC, about 15 to 30 minutes)
+evaluation_needed / evaluation_compare label (or manual run)
+  → analysis job  (environment eval-harness, OIDC, about 15 to 90 minutes)
        build_image.py twice, on the one evaluation Runtime:
          baseline  = HEAD^1 (base side of the PR merge commit) → endpoint `baseline`
          candidate = HEAD   (the PR merge commit)              → endpoint `candidate`
          each: eval-<commit> image in the eval-only ECR repository (skipped if
          the tag exists), endpoint pinned
          to a Runtime version running that digest (unchanged if it already is)
-       run_eval.py --no-grade on both endpoints at the same time, same scenario
-         and data: invoke, answer plan reviews, wait for workflow_complete,
-         download the session, check job_status.json
-       → `eval-run` artifact (ci/baseline/<run>, ci/candidate/<run>, logs)
-       → job outputs baseline_s3_key / candidate_s3_key (session keys in the Runtime bucket)
+       ci_runs.py: n sessions per side (1, or n for compare), baseline i and
+         candidate i together, at most EVAL_MAX_PARALLEL at once; each is
+         run_eval.py --no-grade: invoke, answer plan reviews, wait for
+         workflow_complete, download the session, check job_status.json, and
+         copy it to eval-harness/runs/<run>/<side>/<i>/ in the Runtime bucket
+       → `eval-run` artifact (ci/baseline/<run>..., ci/candidate/<run>..., logs)
+       → job output archive_prefix (eval-harness/runs/<run>/, no bucket)
   → grade job     (needs: analysis, no AWS access)
-       Rules on the candidate (decides) and on the baseline (comparison)
-       → Factcheck (candidate) → LLM Judge and Pairwise (both sides)
-       → job summary with both columns, `eval-scores` artifact, commit status
+       Rules on every session (reported) → hard-failure check on the candidate
+       → compare.py baseline vs candidate → Factcheck → LLM Judge → Pairwise
+       → job summary (both columns + comparison), `eval-scores` artifact, commit status
 ```
 
 ### Baseline and candidate on one Runtime
@@ -95,23 +109,41 @@ code.
 - **Each side's commit** is recorded as `evaluated_commit` in its
   `config.json` (the base commit for the baseline, the merge commit for the
   candidate) and shown in the summary; `git_sha` stays the checkout's commit.
-- **Live logs:** both sides print to the job log while they run, prefixed
-  `[baseline]` / `[candidate]`, and to `logs/<side>.log`, so a timeout or
-  cancellation still leaves their output.
-- **Both must complete.** Pairwise and LLM Judge need both outputs, so
-  `analysis` fails if either side does not complete. Rules on the baseline does
-  not gate: a failing base branch is shown in the summary, not blamed on the
-  pull request.
-- **Cost:** two sessions per evaluation, about twice the model and Fargate cost
-  of one. Reusing a baseline session for an unchanged base commit, scenario and
-  settings would halve it; planned as a follow-up (see Not done yet).
-- **S3 for graders:** only bucket-less keys (`BASELINE_S3_KEY` /
-  `CANDIDATE_S3_KEY`, `deep-insight/fargate_sessions/<session>/`) reach the
-  `grade` job; the bucket name contains the account ID, and GitHub drops job
-  outputs that contain a masked value. Graders that read S3 directly (LLM Judge
-  and Pairwise, once they need more than the downloaded folders) will run with
-  AWS credentials and take the bucket from the evaluation Runtime's
-  `S3_BUCKET_NAME`, never from GitHub.
+- **Live logs:** every session prints to the job log while it runs, prefixed
+  `[baseline#1]`, `[candidate#1]`, ..., and to `logs/<side>-<i>.log`, so a
+  timeout or cancellation still leaves its output.
+- **Which sessions must complete.** Smoke (one per side): both, since Pairwise
+  and LLM Judge need both outputs. Compare: at least one per side; a failed
+  session is a failed sample in the table, not a reason to drop the rest.
+  Rules on the baseline never gates: a failing base branch is shown in the
+  summary, not blamed on the pull request.
+- **Cost:** two sessions per smoke evaluation ($2 to $7 each for
+  jungle_market_simple), 2n for compare (n=3: about $15 to $45 and 40
+  minutes). Reusing baseline sessions for an unchanged base commit, scenario
+  and settings would halve it; planned as a follow-up (see Not done yet).
+- **Where the sessions are kept.** The Runtime and the Fargate code executor
+  always write a session to `deep-insight/fargate_sessions/<session_id>/`, the
+  same prefix as the users' sessions in the same bucket, and that path is
+  fixed in their code (the Fargate image is not rebuilt here). So after each
+  session `run_eval.py --archive-key` copies it, S3 to S3, to one folder per
+  workflow run:
+
+  ```text
+  eval-harness/runs/20261201-011023-pr178/   (UTC start time, PR number; manual runs: -manual)
+    baseline/1/  run.json  config.json  usage.json  events.jsonl  session/...
+    candidate/1/ ...
+    baseline/2/  ...                          (compare: one folder per session)
+  ```
+
+  The original under `fargate_sessions/` stays; the GitHub role has no delete
+  permission there, since that prefix also holds the users' sessions. A copy
+  that fails is recorded as `archive_error` in `run.json` and shown in the
+  summary; it does not fail the session.
+- **S3 for graders:** only the bucket-less `archive_prefix` reaches the
+  `grade` job (`EVAL_ARCHIVE_PREFIX`); the bucket name contains the account
+  ID, and GitHub drops job outputs that contain a masked value. Graders that
+  read S3 directly will run with AWS credentials and take the bucket from the
+  evaluation Runtime's `S3_BUCKET_NAME`, never from GitHub.
 - `DEFAULT` ends up on whichever version was created last. CI does not use it;
   check `eval_runtime.py status` before using the evaluation Runtime by hand.
 
@@ -155,15 +187,22 @@ reported as `download_failed`.
 ## Implemented now
 
 - **Triggers** as above. `mark-not-evaluated` handles new commits.
-  `analysis` runs for `labeled` (our label only), `opened` with the label, and
-  manual `workflow_dispatch`; pull requests from forks never reach it.
+  `analysis` runs for `labeled` (our two labels only), `opened` with one of
+  them, and manual `workflow_dispatch`; pull requests from forks never reach
+  it.
 - **Manual run inputs:** `scenario` (empty means the `EVAL_SCENARIO`
-  variable), `baseline_ref` (default `main`), `baseline_session_id` and
+  variable), `baseline_ref` (default `main`), `repeat` (sessions per side;
+  1 is smoke, 2 or more compare, at most `EVAL_MAX_REPEAT`), `baseline_session_id` and
   `candidate_session_id` (re-download and grade two existing sessions without
-  a build or analysis; both or neither) and `build_image` (default true; false
-  uses the endpoints as they are). A re-grade does not change the commit
-  status, since it does not evaluate the commit; its duration and cost show as
-  unknown.
+  a build or analysis; both or neither, `repeat` 1) and `build_image` (default
+  true; false uses the endpoints as they are). A re-grade does not change the
+  commit status, since it does not evaluate the commit; its duration and cost
+  show as unknown.
+- **Run plan check** (first step after the checkout): `repeat` must be 1 to
+  `EVAL_MAX_REPEAT`, and the sessions must fit in the 2-hour AWS role
+  session: batches of `EVAL_MAX_PARALLEL` at about 25 minutes each, plus 30
+  minutes for the builds. With the defaults (4 at once) that allows up to 5
+  per side; at 2 at once, up to 3.
 - **`build_image.py --rev <git revision> --endpoint <name>`**: the revision
   resolves to one commit, which gives both the tag `eval-<first 12
   characters>` and the source. Images go to the eval-only ECR repository
@@ -200,14 +239,30 @@ reported as `download_failed`.
     recompute grader reads, without re-uploading the same 1.8 MB every run.
   - `config.json` also records the Runtime image and, in Actions, the run ID,
     ref and run URL.
-- **`grade`**: Rules is the existing rule grader (`grade.py`, exit 1 when
-  `core_pass` is false). Factcheck, LLM Judge and Pairwise are entry points
-  that receive the run folder and print Hello World. `ci_summary.py` writes the
-  run and score table to the job summary.
+- **`grade`**
+  - Rules (`grade.py`) on every session of both sides, written to each run
+    folder's `scores.json`. `core_pass` is reported, not gating: its thresholds
+    (match rates, recompute counts) move from run to run.
+  - `ci_gate.py` fails the job only on hard failures of a candidate session:
+    the run did not complete or `job_status.json` is not Success, required
+    artifacts are missing, or the report has `[n]` references with no
+    citation. Smoke: every candidate session must pass. Compare: reported
+    only.
+  - `compare.py eval_results/ci/baseline eval_results/ci/candidate`: rates
+    with Wilson intervals, means ± std, Δ with a bootstrap interval (▲/▼ only
+    with at least 5 a side), pass^k. It goes under the table in the job
+    summary and into `eval-scores`.
+  - Factcheck, LLM Judge and Pairwise are entry points that receive the side
+    folders and print Hello World.
+  - `ci_summary.py`: one column per side; with one session the session's own
+    values, with several the counts (completed, Success, core_pass) and means
+    (duration, cost), plus the S3 copy folder.
 - **Commit status** `Eval harness / evaluated commit`: pending ("Queued")
   from `queued`, pending ("Analysis running") when `analysis` starts, failure
   or error if it does not complete, success, failure or error when `grade`
-  ends, and error from `cancelled`.
+  ends, and error from `cancelled`. Success says which it was: "Smoke passed
+  (1 session per side): no hard failures. Not a comparison." or "Compared n
+  sessions per side; see the summary."
 - **AWS account ID stays out of GitHub.** The repository is public, so logs,
   job summaries and artifacts can be read by any signed-in user. The two ARNs
   are environment secrets (printed as `***`), the account ID is masked with
@@ -228,6 +283,9 @@ GitHub environment `eval-harness`:
 | `EVAL_REGION` | variable | `us-west-2` |
 | `EVAL_SCENARIO` | variable | scenario for labeled runs, e.g. `jungle_market_simple` |
 | `EVAL_IMAGE_BUILDER` | variable | optional; CodeBuild project, default `deep-insight-eval-image-builder` |
+| `EVAL_COMPARE_REPEAT` | variable | optional; sessions per side for `evaluation_compare`, default 3 |
+| `EVAL_MAX_REPEAT` | variable | optional; largest `repeat` accepted, default 5 |
+| `EVAL_MAX_PARALLEL` | variable | optional; sessions at once, both sides together, default 4 |
 
 The environment's required reviewers approve each `analysis` run. Its
 deployment branch policy must allow the refs the workflow runs on: for
@@ -248,9 +306,10 @@ It creates the GitHub OIDC provider (skip with `CreateOidcProvider=false` if
 the account has one) and a role that only
 `repo:aws-samples/sample-deep-insight:environment:eval-harness` can assume,
 for at most 2 hours. The role can invoke the evaluation Runtime, read its
-configuration, put and get `uploads/eval-*` and `deep-insight/feedback/*`, and
-list and get `deep-insight/fargate_sessions/*`. It cannot invoke the Runtime
-that serves users.
+configuration, put and get `uploads/eval-*`, `deep-insight/feedback/*` and
+`eval-harness/runs/*` (the session copies), and list and get
+`deep-insight/fargate_sessions/*`. It cannot delete anything and cannot
+invoke the Runtime that serves users.
 
 Then the image builder (`infra/eval-image-builder.yaml`):
 
@@ -277,14 +336,16 @@ execution role).
 
 ### Not done yet
 
-- Reusing a baseline session: look up an earlier baseline run of the same base
-  commit, scenario and Runtime settings and grade it instead of running it
-  again.
+- Reusing baseline sessions: look up earlier baseline copies of the same
+  `managed-agentcore/` tree, scenario and Runtime settings and grade them
+  instead of running them again (plans/repeated-runs.md, PR-2).
+- No retention for `eval-harness/runs/`: the copies stay until removed. A
+  lifecycle rule belongs to the bucket's own stack, not to this harness.
 - Source zips are not cleaned up: each built commit leaves one in S3 (ECR
   expires images beyond the newest 100).
 - Evaluating `managed-agentcore/fargate-runtime/` changes (see above).
-- Agent-level unit runs with planted errors, the real Factcheck, LLM Judge and
-  Pairwise graders, Langfuse logging and a merge-blocking verdict (#175).
+- The real Factcheck, LLM Judge and Pairwise graders, Langfuse logging and a
+  merge-blocking verdict (#175).
 
 ## References
 

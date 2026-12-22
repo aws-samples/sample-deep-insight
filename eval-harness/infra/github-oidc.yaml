@@ -84,6 +84,12 @@ Resources:
                 Effect: Allow
                 Action: s3:GetObject
                 Resource: !Sub arn:${AWS::Partition}:s3:::${BucketName}/deep-insight/fargate_sessions/*
+              - Sid: KeepEvalRunCopies
+                # run_eval.py --archive-key: each CI session is copied (S3 to S3)
+                # to eval-harness/runs/<run>/<side>/<i>/. Nothing is deleted.
+                Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub arn:${AWS::Partition}:s3:::${BucketName}/eval-harness/runs/*
               - Sid: ListSessionArtifacts
                 Effect: Allow
                 Action: s3:ListBucket
@@ -93,6 +99,7 @@ Resources:
                     s3:prefix:
                       - deep-insight/fargate_sessions/*
                       - uploads/eval-*
+                      - eval-harness/runs/*
 
 Outputs:
   RoleArn:
