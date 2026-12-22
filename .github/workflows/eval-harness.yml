@@ -1,10 +1,12 @@
 name: Eval harness
 
 on:
-  # Evaluation runs only for a pull request labeled `evaluation_needed`: when
-  # the label is added, or when a PR is opened with the label. New commits on a
-  # labeled PR do not re-run it; they only mark the new commit as not evaluated
-  # and remove the label, so adding the label again evaluates the new commit.
+  # Evaluation runs only for a pull request labeled `evaluation_needed` (smoke:
+  # one session per side) or `evaluation_compare` (n sessions per side and the
+  # compare.py table): when the label is added, or when a PR is opened with it.
+  # New commits on a labeled PR do not re-run it; they only mark the new commit
+  # as not evaluated and remove the labels, so adding one again evaluates the
+  # new commit.
   pull_request:
     types: [opened, labeled, synchronize]
   workflow_dispatch:
@@ -30,6 +32,10 @@ on:
         type: boolean
         required: false
         default: true
+      repeat:
+        description: Sessions per side (1 = smoke; 2 or more = compare, at most EVAL_MAX_REPEAT, default 5)
+        required: false
+        default: '1'
 
 permissions:
   contents: read
@@ -41,7 +47,8 @@ concurrency:
   group: >-
     eval-harness-${{
       (github.event.action == 'opened' || github.event.action == 'synchronize' ||
-       (github.event.action == 'labeled' && github.event.label.name == 'evaluation_needed'))
+       (github.event.action == 'labeled' &&
+        (github.event.label.name == 'evaluation_needed' || github.event.label.name == 'evaluation_compare')))
       && format('pr-{0}', github.event.pull_request.number) || github.run_id
     }}
   cancel-in-progress: true
@@ -49,6 +56,7 @@ concurrency:
 env:
   STATUS_CONTEXT: Eval harness / evaluated commit
   LABEL: evaluation_needed
+  COMPARE_LABEL: evaluation_compare
 
 jobs:
   mark-not-evaluated:
@@ -57,7 +65,8 @@ jobs:
     # read-only token and cannot set statuses or labels.
     if: >-
       github.event.action == 'synchronize' &&
-      contains(github.event.pull_request.labels.*.name, 'evaluation_needed') &&
+      (contains(github.event.pull_request.labels.*.name, 'evaluation_needed') ||
+       contains(github.event.pull_request.labels.*.name, 'evaluation_compare')) &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -75,12 +84,16 @@ jobs:
           gh api "repos/$REPO/statuses/$SHA" \
             -f state=pending -f context="$STATUS_CONTEXT" \
             -f description="Not evaluated yet. Add the $LABEL label to evaluate this commit."
-      - name: Remove the label
+      - name: Remove the labels
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
-        run: gh api -X DELETE "repos/$REPO/issues/$PR/labels/$LABEL"
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ' ') }}
+        run: |
+          for l in $LABELS; do
+            case "$l" in "$LABEL"|"$COMPARE_LABEL") gh api -X DELETE "repos/$REPO/issues/$PR/labels/$l" ;; esac
+          done
 
   # Marks the commit before the analysis waits for the Runtime lock, so a request
   # that is cancelled while queued still leaves a trace (see `cancelled`).
@@ -91,8 +104,11 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.pull_request.head.repo.full_name == github.repository && (
-        (github.event.action == 'labeled' && github.event.label.name == 'evaluation_needed') ||
-        (github.event.action == 'opened' && contains(github.event.pull_request.labels.*.name, 'evaluation_needed'))))
+        (github.event.action == 'labeled' &&
+         (github.event.label.name == 'evaluation_needed' || github.event.label.name == 'evaluation_compare')) ||
+        (github.event.action == 'opened' &&
+         (contains(github.event.pull_request.labels.*.name, 'evaluation_needed') ||
+          contains(github.event.pull_request.labels.*.name, 'evaluation_compare')))))
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -115,8 +131,10 @@ jobs:
     name: Build images and run baseline and candidate on the evaluation Runtime
     needs: queued
     runs-on: ubuntu-latest
-    # Two build steps of up to 30 minutes each plus the analyses (run_eval.py
-    # --timeout 3000; jungle_market about 25 minutes, jungle_market_simple 13).
+    # The AWS role lasts 2 hours, so the whole job must fit in it: builds (up
+    # to 30 minutes each, usually a few) plus the sessions in batches of
+    # EVAL_MAX_PARALLEL (about 13 to 20 minutes each for jungle_market_simple).
+    # "Check the run plan" refuses a repeat count that would not fit.
     timeout-minutes: 120
     # Approval, allowed refs, and the AWS role/Runtime ARNs (secrets) live here.
     environment: eval-harness
@@ -131,10 +149,10 @@ jobs:
       statuses: write
     outputs:
       scenario: ${{ steps.analysis.outputs.scenario }}
-      # S3 keys without the bucket: the bucket name contains the (masked) account
+      repeat: ${{ steps.plan.outputs.repeat }}
+      # A key without the bucket: the bucket name contains the (masked) account
       # ID, and GitHub does not pass job outputs that contain a masked value.
-      baseline_s3_key: ${{ steps.analysis.outputs.baseline_s3_key }}
-      candidate_s3_key: ${{ steps.analysis.outputs.candidate_s3_key }}
+      archive_prefix: ${{ steps.plan.outputs.archive_prefix }}
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
@@ -150,6 +168,16 @@ jobs:
       BASELINE_REF: ${{ inputs.baseline_ref || 'main' }}
       # Labeled PRs always build; a manual run can skip it to use the endpoints as they are.
       BUILD_IMAGE: ${{ github.event_name != 'workflow_dispatch' || inputs.build_image }}
+      # Sessions per side: 1 for evaluation_needed, EVAL_COMPARE_REPEAT (default 3)
+      # for evaluation_compare, the input for a manual run.
+      REPEAT: >-
+        ${{ github.event_name == 'workflow_dispatch' && inputs.repeat ||
+            ((github.event.label.name == 'evaluation_compare' ||
+              (github.event.action == 'opened' && contains(github.event.pull_request.labels.*.name, 'evaluation_compare')))
+             && (vars.EVAL_COMPARE_REPEAT || '3') || '1') }}
+      MAX_REPEAT: ${{ vars.EVAL_MAX_REPEAT || '5' }}
+      MAX_PARALLEL: ${{ vars.EVAL_MAX_PARALLEL || '4' }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
     defaults:
       run:
         shell: bash
@@ -199,6 +227,31 @@ jobs:
           echo "BASELINE_COMMIT=$rev" >> "$GITHUB_ENV"
           echo "CANDIDATE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "baseline: $rev, candidate: $(git rev-parse HEAD)"
+      # How many sessions, and where in S3 they are kept. One run of the
+      # workflow gets one folder: eval-harness/runs/<UTC time>-pr<number>/
+      # (manual runs: -manual), with <side>/<i>/ per session.
+      - name: Check the run plan
+        id: plan
+        run: |
+          case "$REPEAT" in ''|*[!0-9]*) echo "repeat must be a number, got '$REPEAT'"; exit 1 ;; esac
+          if [ "$REPEAT" -lt 1 ] || [ "$REPEAT" -gt "$MAX_REPEAT" ]; then
+            echo "repeat must be 1 to $MAX_REPEAT (EVAL_MAX_REPEAT), got $REPEAT"; exit 1
+          fi
+          if [ -n "$CANDIDATE_SESSION_ID" ] && [ "$REPEAT" -ne 1 ]; then
+            echo "re-grading existing sessions takes repeat 1"; exit 1
+          fi
+          # Sessions run in batches of MAX_PARALLEL; allow about 25 minutes a
+          # batch plus 30 for the builds inside the 2-hour AWS role session.
+          batches=$(( (2 * REPEAT + MAX_PARALLEL - 1) / MAX_PARALLEL ))
+          if [ $(( batches * 25 + 30 )) -gt 115 ]; then
+            echo "$REPEAT sessions per side at $MAX_PARALLEL at once need $batches batches, more than the 2-hour AWS session allows; raise EVAL_MAX_PARALLEL or lower repeat"; exit 1
+          fi
+          suffix=${PR_NUMBER:+pr$PR_NUMBER}
+          prefix="eval-harness/runs/$(date -u +%Y%m%d-%H%M%S)-${suffix:-manual}/"
+          echo "repeat=$REPEAT" >> "$GITHUB_OUTPUT"
+          echo "archive_prefix=$prefix" >> "$GITHUB_OUTPUT"
+          echo "ARCHIVE_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "$REPEAT session(s) per side, at most $MAX_PARALLEL at once; copies under $prefix"
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
@@ -235,33 +288,18 @@ jobs:
         if: env.CANDIDATE_SESSION_ID == '' && env.BUILD_IMAGE == 'true'
         timeout-minutes: 30
         run: python build_image.py --rev HEAD --endpoint candidate
-      # Same scenario, same uploaded data, two sessions at the same time.
-      - name: Run baseline and candidate, download both sessions
+      # Same scenario, same uploaded data; baseline i and candidate i start
+      # together. Each session's output goes to the job log as it happens
+      # (prefixed [<side>#<i>]) and to logs/<side>-<i>.log.
+      - name: Run baseline and candidate sessions, download and copy them
         id: analysis
         run: |
           echo "scenario=$SCENARIO" >> "$GITHUB_OUTPUT"
-          mkdir -p logs
-          # Each side's output goes to the job log as it happens (prefixed, so a
-          # timeout or cancellation still leaves it) and to logs/<side>.log.
-          # pipefail makes the function's status that of run_eval.py.
-          run_side() {
-            local args=(--scenario "$SCENARIO" --tag "ci/$1" --qualifier "$1" --no-grade --timeout 3000
-                        --code-commit "$3")
-            if [ -n "$2" ]; then args+=(--session-id "$2"); fi
-            python -u run_eval.py "${args[@]}" 2>&1 | tee "logs/$1.log" | sed -u "s/^/[$1] /"
-          }
-          run_side baseline "$BASELINE_SESSION_ID" "$BASELINE_COMMIT" & base_pid=$!
-          run_side candidate "$CANDIDATE_SESSION_ID" "$CANDIDATE_COMMIT" & cand_pid=$!
-          base_rc=0; cand_rc=0
-          wait "$base_pid" || base_rc=$?
-          wait "$cand_pid" || cand_rc=$?
-          for side in baseline candidate; do
-            key=$(python -c "import json,glob,sys; f=glob.glob(f'eval_results/ci/{sys.argv[1]}/*/run.json'); print(json.load(open(f[0])).get('session_s3_key','') if f else '')" "$side")
-            echo "${side}_s3_key=$key" >> "$GITHUB_OUTPUT"
-            echo "$side session: ${key:-none}"
-          done
-          echo "baseline exit $base_rc, candidate exit $cand_rc"
-          [ "$base_rc" -eq 0 ] && [ "$cand_rc" -eq 0 ]
+          python -u ci_runs.py --scenario "$SCENARIO" --repeat "$REPEAT" --max-parallel "$MAX_PARALLEL" \
+            --timeout 3000 --baseline-commit "$BASELINE_COMMIT" --candidate-commit "$CANDIDATE_COMMIT" \
+            --archive-prefix "$ARCHIVE_PREFIX" \
+            ${BASELINE_SESSION_ID:+--baseline-session-id "$BASELINE_SESSION_ID"} \
+            ${CANDIDATE_SESSION_ID:+--candidate-session-id "$CANDIDATE_SESSION_ID"}
       # Artifacts are public too: replace the account ID in the run folder's text
       # files (config.json, run.json, events.jsonl, ...) before uploading.
       - name: Remove the AWS account ID from the run folder
@@ -306,10 +344,10 @@ jobs:
       SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       SCENARIO: ${{ needs.analysis.outputs.scenario }}
-      # Where each side's session lives in the evaluation Runtime's bucket, for
-      # graders that read S3 directly (they get the bucket from AWS, not GitHub).
-      BASELINE_S3_KEY: ${{ needs.analysis.outputs.baseline_s3_key }}
-      CANDIDATE_S3_KEY: ${{ needs.analysis.outputs.candidate_s3_key }}
+      REPEAT: ${{ needs.analysis.outputs.repeat }}
+      # Where the sessions were copied in the evaluation Runtime's bucket
+      # (<prefix><side>/<i>/session/), for graders that read S3 directly.
+      EVAL_ARCHIVE_PREFIX: ${{ needs.analysis.outputs.archive_prefix }}
     defaults:
       run:
         shell: bash
@@ -335,41 +373,50 @@ jobs:
         run: |
           for side in baseline candidate; do
             dirs=(eval_results/ci/$side/*/)
-            if [ "${#dirs[@]}" -ne 1 ] || [ ! -d "${dirs[0]}" ]; then
-              echo "expected exactly one $side run folder, found: ${dirs[*]}"; exit 1
-            fi
-            echo "${side^^}_DIR=${dirs[0]%/}" >> "$GITHUB_ENV"
+            if [ ! -d "${dirs[0]}" ]; then echo "no $side run folder"; exit 1; fi
+            echo "$side: ${#dirs[@]} run folder(s)"
           done
+          if [ "$REPEAT" = 1 ]; then echo "MODE=smoke" >> "$GITHUB_ENV"; else echo "MODE=compare" >> "$GITHUB_ENV"; fi
           mkdir -p results
-      # No AWS access in this job. Rules on the candidate decides the result;
-      # Rules on the baseline is for comparison only. LLM Judge and Pairwise get
-      # both sides (folders here, S3 keys in BASELINE_S3_KEY / CANDIDATE_S3_KEY) and are
-      # still entry points; they will need Bedrock and S3 later.
-      - name: Rules (candidate)
-        timeout-minutes: 2
-        run: python grade.py "$CANDIDATE_DIR" --scenario "$SCENARIO" | tee results/rules-candidate.log
-      - name: Rules (baseline, for comparison)
-        timeout-minutes: 2
-        run: python grade.py "$BASELINE_DIR" --scenario "$SCENARIO" | tee results/rules-baseline.log || echo "baseline did not pass the rules; not gating"
+      # Rules (grade.py) on every session of both sides. One session varies too
+      # much to judge by its thresholds (#179), so core_pass is reported, not
+      # gating; the next step fails only on hard failures.
+      - name: Rules (every session)
+        timeout-minutes: 5
+        run: |
+          for d in eval_results/ci/*/*/; do
+            d=${d%/}; side=$(basename "$(dirname "$d")")
+            python grade.py "$d" --scenario "$SCENARIO" --quiet && r=PASS || r=FAIL
+            echo "$side $(basename "$d"): core_pass $r" | tee -a results/rules.log
+          done
+      - name: Hard failures (candidate)
+        run: python ci_gate.py eval_results/ci/candidate --mode "$MODE" | tee results/gate.log
+      - name: Compare baseline and candidate
+        if: always() && env.MODE != ''
+        run: |
+          python compare.py eval_results/ci/baseline eval_results/ci/candidate --scenario "$SCENARIO" \
+            --out results/compare.md > /dev/null
       - name: Factcheck
         timeout-minutes: 1
-        run: python graders/factcheck.py "$CANDIDATE_DIR" | tee results/factcheck.log
+        run: python graders/factcheck.py eval_results/ci/candidate | tee results/factcheck.log
       - name: LLM Judge
         timeout-minutes: 1
-        run: python graders/judge.py --candidate "$CANDIDATE_DIR" --baseline "$BASELINE_DIR" | tee results/judge.log
+        run: python graders/judge.py --candidate eval_results/ci/candidate --baseline eval_results/ci/baseline | tee results/judge.log
       - name: Pairwise
         timeout-minutes: 1
-        run: python graders/pairwise.py --candidate "$CANDIDATE_DIR" --baseline "$BASELINE_DIR" | tee results/pairwise.log
+        run: python graders/pairwise.py --candidate eval_results/ci/candidate --baseline eval_results/ci/baseline | tee results/pairwise.log
       - name: Summary
-        if: always() && env.CANDIDATE_DIR != ''
-        run: python ci_summary.py "$BASELINE_DIR" "$CANDIDATE_DIR" >> "$GITHUB_STEP_SUMMARY"
+        if: always() && env.MODE != ''
+        run: |
+          python ci_summary.py eval_results/ci/baseline eval_results/ci/candidate \
+            --compare results/compare.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload scores and logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: eval-scores
           path: |
-            eval-harness/results/*.log
+            eval-harness/results/
             eval-harness/eval_results/ci/*/*/scores.json
           if-no-files-found: warn
           retention-days: 14
@@ -380,8 +427,10 @@ jobs:
         env:
           JOB_STATUS: ${{ job.status }}
         run: |
+          if [ "$MODE" = compare ]; then ok="Compared $REPEAT sessions per side; see the summary."
+          else ok="Smoke passed (1 session per side): no hard failures. Not a comparison."; fi
           case "$JOB_STATUS" in
-            success) state=success; desc="This commit was evaluated: all steps passed." ;;
+            success) state=success; desc="$ok" ;;
             cancelled) state=error; desc="Evaluation was cancelled." ;;
             *) state=failure; desc="Evaluation failed on this commit." ;;
           esac
@@ -422,8 +471,10 @@ jobs:
       # label belongs to the newer request (mark-not-evaluated handles that).
       - name: Remove the label so it can be added again
         if: github.event_name == 'pull_request'
+        env:
+          EVENT_LABEL: ${{ github.event.label.name || 'evaluation_needed' }}
         run: |
           head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
           if [ "$head" = "$SHA" ]; then
-            gh api -X DELETE "repos/$REPO/issues/$PR/labels/$LABEL" || echo "label already removed"
+            gh api -X DELETE "repos/$REPO/issues/$PR/labels/$EVENT_LABEL" || echo "label already removed"
           fi

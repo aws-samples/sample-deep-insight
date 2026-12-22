@@ -1,7 +1,10 @@
 # 계획: baseline/candidate 반복 실행 비교 (#179)
 
-상태: 계획만. 코드 변경 없음. 이 문서를 보고 구현 PR 을 나눠 올린다.
-전제: #178 (baseline/candidate 를 한 평가 Runtime 의 두 endpoint 에서 실행) 이 머지된 상태.
+상태: PR-1 (3~5절, 7~9절) 과 S3 평가 폴더 (4-1절) 는 #180 에서 구현. PR-2 (6절) 와 PR-3 은 남음.
+전제: #178 (baseline/candidate 를 한 평가 Runtime 의 두 endpoint 에서 실행) 머지됨.
+
+정한 것 (2026-12-23): compare 기본 n=3, 라벨 `evaluation_compare`, smoke 는 core_pass 비율 기준을 표시만,
+평가 폴더 이름은 UTC 시각 + PR 번호, fargate_sessions 원본은 그대로 둔다.
 
 ## 1. 배경
 
@@ -81,6 +84,23 @@ baseline 이 Rules 를 통과하지 못한 적도 있다. 즉 세션 1개씩 비
   n 과 병렬 상한으로 2시간 안에 끝나게 제한한다 (아래 7절).
 - job outputs 의 `*_s3_key` 는 쪽마다 하나에서 목록 (JSON 배열) 으로 바뀐다.
 
+## 4-1. S3 평가 폴더
+
+런타임과 Fargate 코드 실행기는 세션을 항상 `deep-insight/fargate_sessions/<session_id>/` 에 쓴다.
+사용자 세션과 같은 버킷, 같은 prefix 이고, 경로는 두 코드에 고정돼 있다 (Fargate 이미지는 평가에서 다시 빌드하지 않는다).
+그래서 세션이 끝나면 `run_eval.py --archive-key` 가 S3 안에서 복사해 workflow run 하나를 한 폴더에 모은다.
+
+```text
+eval-harness/runs/20261201-011023-pr178/      UTC 시작 시각 + PR 번호 (수동 실행은 -manual)
+  baseline/1/   run.json config.json usage.json events.jsonl session/...
+  candidate/1/
+  baseline/2/   (compare: 세션마다 하나)
+```
+
+- 원본은 지우지 않는다. 그 prefix 에 사용자 세션도 있어서 GitHub 역할에 삭제 권한을 주지 않는다.
+- 복사가 실패하면 `run.json` 의 `archive_error` 로 남기고 세션은 실패로 보지 않는다.
+- 보관 기간은 버킷 쪽 lifecycle 로 정할 일이라 이 PR 에서는 두지 않는다.
+
 ## 5. 채점
 
 `grade` job:
@@ -113,7 +133,8 @@ core_pass 의 비율 기준 (match_rate 0.95, recompute_match_rate 1.0 등) 은 
 
 baseline 은 대부분 main 이고 PR 마다 같은 코드다. 매번 n 회 다시 돌리면 비용이 두 배다.
 
-- 위치: `s3://<Runtime bucket>/eval-harness/baselines/<scenario>/<tree hash>/<settings hash>/<run 폴더>/`
+- 위치: 4-1절의 `eval-harness/runs/` 복사본을 그대로 쓰고, 찾기 위한 색인만 둔다:
+  `eval-harness/baselines/<scenario>/<tree hash>/<settings hash>.json` (복사본 key 목록)
   - tree hash: `git rev-parse <baseline rev>:managed-agentcore` (#178 검증에서 본 그 값)
   - settings hash: 다음을 정렬한 JSON 의 sha256 앞 12자
     - 이미지 digest
@@ -183,7 +204,7 @@ status 를 실패로 바꾸지 않는다.
 
 | PR | 내용 | 바뀌는 파일 |
 |---|---|---|
-| PR-1 | 한쪽당 n 회 실행, compare.py 를 summary 에, smoke 게이트 | `.github/workflows/eval-harness.yml`, `run_eval.py` (필요 시), `ci_summary.py`, 새 `ci_gate.py`, `CI.md`, tests |
+| PR-1 (#180, 구현) | 한쪽당 n 회 실행, compare.py 를 summary 에, smoke 게이트, S3 평가 폴더 | `.github/workflows/eval-harness.yml`, `run_eval.py --archive-key`, 새 `ci_runs.py`, 새 `ci_gate.py`, `ci_summary.py`, `infra/github-oidc.yaml`, `CI.md`, tests |
 | PR-2 | baseline 표본 저장과 재사용 | 새 `baseline_store.py`, workflow, `infra/github-oidc.yaml`, `CI.md`, tests |
 | PR-3 | compare 결과를 판정에 연결 | #175 과 함께 |
 
