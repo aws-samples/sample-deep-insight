@@ -42,6 +42,7 @@ The invoke and feedback logic mirrors managed-agentcore/02_invoke_agentcore_runt
 which can't be imported (it parses CLI args and loads .env at import time).
 """
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -64,6 +65,10 @@ sys.path.insert(0, str(HERE))
 from grade import grade_run, load_scenario  # noqa: E402
 
 SESSIONS_PREFIX = "deep-insight/fargate_sessions/"
+# A session has a few hundred small objects; one request each is latency-bound,
+# so downloads and copies run this many at a time (boto3 clients are thread-safe).
+S3_WORKERS = 16
+COPY_OBJECT_MAX = 5 * 1024 ** 3  # CopyObject's limit; larger objects use the managed multipart copy
 
 
 def log(msg):
@@ -147,19 +152,32 @@ def find_session(s3, bucket, since):
     return newest[0] if newest else None
 
 
-def download_session(s3, bucket, session_id, dest):
-    """Mirror the session folder; files under its artifacts/ land in dest/artifacts/."""
+def session_objects(s3, bucket, session_id):
+    """(key, path relative to the session folder, size) for every object of the session."""
     prefix = f"{SESSIONS_PREFIX}{session_id}/"
-    n = 0
+    out = []
     for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
         for obj in page.get("Contents", []):
             rel = obj["Key"][len(prefix):]
-            if not rel or rel.endswith("/"):
-                continue
-            target = dest / "s3" / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            s3.download_file(bucket, obj["Key"], str(target))
-            n += 1
+            if rel and not rel.endswith("/"):
+                out.append((obj["Key"], rel, obj.get("Size", 0)))
+    return out
+
+
+def in_parallel(fn, items):
+    """fn(item) for every item, S3_WORKERS at a time; the first error is raised after all finish."""
+    with concurrent.futures.ThreadPoolExecutor(S3_WORKERS) as pool:
+        for f in [pool.submit(fn, item) for item in items]:
+            f.result()
+    return len(items)
+
+
+def download_session(s3, bucket, session_id, dest):
+    """Mirror the session folder; files under its artifacts/ land in dest/artifacts/."""
+    objects = session_objects(s3, bucket, session_id)
+    for _, rel, _ in objects:
+        (dest / "s3" / rel).parent.mkdir(parents=True, exist_ok=True)
+    n = in_parallel(lambda o: s3.download_file(bucket, o[0], str(dest / "s3" / o[1])), objects)
     src = dest / "s3" / "artifacts"
     if src.is_dir():
         (dest / "artifacts").symlink_to(Path("s3") / "artifacts", target_is_directory=True)
@@ -203,15 +221,16 @@ def archive(s3, bucket, session_id, run_dir, key):
     """Copy the session to <key>session/ and the run's own files to <key>; returns the number of objects."""
     if not key.endswith("/"):
         key += "/"
-    src = f"{SESSIONS_PREFIX}{session_id}/"
-    n = 0
-    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=src):
-        for obj in page.get("Contents", []):
-            rel = obj["Key"][len(src):]
-            if not rel or rel.endswith("/"):
-                continue
-            s3.copy({"Bucket": bucket, "Key": obj["Key"]}, bucket, f"{key}session/{rel}")
-            n += 1
+
+    def copy(obj):
+        src_key, rel, size = obj
+        source = {"Bucket": bucket, "Key": src_key}
+        if size < COPY_OBJECT_MAX:
+            s3.copy_object(CopySource=source, Bucket=bucket, Key=f"{key}session/{rel}")
+        else:
+            s3.copy(source, bucket, f"{key}session/{rel}")
+
+    n = in_parallel(copy, session_objects(s3, bucket, session_id))
     for name in ARCHIVE_FILES:
         path = Path(run_dir) / name
         if path.is_file():

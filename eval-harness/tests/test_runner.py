@@ -320,7 +320,7 @@ def test_archive_copies_the_session_and_run_files(tmp_path):
     meta, _, s3, _, run_dir = run(tmp_path, "jungle_market_simple", n_reviews=1, no_grade=True)
     (run_dir / "config.json").write_text("{}")
     copies = []
-    s3.copy = lambda src, bucket, key: copies.append((src["Key"], bucket, key))
+    s3.copy_object = lambda CopySource, Bucket, Key: copies.append((CopySource["Key"], Bucket, Key))
     key = "eval-harness/runs/20261201-011023-pr178/candidate/1/"
     run_eval.keep_copy(s3, "bucket-x", meta, run_dir, key)
     assert copies and all(b == "bucket-x" and k.startswith(key + "session/") for _, b, k in copies)
@@ -335,7 +335,7 @@ def test_failed_archive_is_recorded_not_raised(tmp_path):
 
     def denied(*a, **k):
         raise ClientError({"Error": {"Code": "AccessDenied"}}, "CopyObject")
-    s3.copy = denied
+    s3.copy_object = denied
     run_eval.keep_copy(s3, "bucket-x", meta, run_dir, "eval-harness/runs/x/baseline/1")
     saved = json.loads((run_dir / "run.json").read_text())
     assert "archive_s3_key" not in saved and "AccessDenied" in saved["archive_error"]
