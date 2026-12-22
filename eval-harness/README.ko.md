@@ -8,7 +8,8 @@ Deep Insight의 자동 채점표입니다. 코드, 프롬프트, 모델을 바�
 1. **핵심 기능이 여전히 동작하는가?** → 실행마다 PASS / FAIL
 2. **무엇이 얼마나 좋아지거나 나빠졌는가?** → 변경 전후 비교표
 
-이 버전은 규칙으로만 채점합니다. 모델 호출이 없으므로 채점 비용도 없습니다.
+기본 채점은 규칙으로만 해서 비용이 없습니다. `grade.py --factcheck`를 붙이면 정답지 체크가 더해지는데,
+Bedrock의 모델(`config/llm.yaml`)이 리포트를 읽고 `answer_keys/<dataset>.json`의 사실에 대한 진술을 하나씩 확인합니다.
 [Eval harness GitHub Actions](CI.md)는 PR에 `evaluation_needed` 라벨(smoke: 한쪽당 세션 1개)이나
 `evaluation_compare` 라벨(한쪽당 세션 3개와 비교표)을 붙일 때, 또는 라벨이 붙은 채로 PR이 열릴 때만 실행됩니다.
 이후 새 커밋이 올라오면 평가는 다시 돌지 않고, 새 커밋을 "평가 전"(대기)으로 표시한 뒤
@@ -18,8 +19,9 @@ Deep Insight의 자동 채점표입니다. 코드, 프롬프트, 모델을 바�
 두 endpoint에서 실행합니다(`ci_runs.py` → `run_eval.py --no-grade`). 세션마다 Runtime 버킷의
 `eval-harness/runs/` 아래에 복사본을 남깁니다. 이어서 `grade` job이 규칙 검사(`grade.py`) → Factcheck →
 LLM Judge → Pairwise와 `compare.py`를 실행하고, 명백한 고장(실행 미완료, 필수 산출물 누락, 깨진 `[n]`)일 때만
-실패로 처리합니다. 세션 하나는 실행마다 흔들림이 커서 점수로 판정하지 않습니다. Factcheck, LLM Judge, Pairwise는
-아직 진입점만 있습니다. 설정과 자세한 내용은 [CI.md](CI.md)에 있습니다.
+실패로 처리합니다. 세션 하나는 실행마다 흔들림이 커서 점수로 판정하지 않습니다. Factcheck는 모든 세션에 돌고
+(grade job 전용 environment로 승인 없이 Bedrock을 씁니다), LLM Judge와 Pairwise는 아직 진입점만 있습니다.
+설정과 자세한 내용은 [CI.md](CI.md)에 있습니다.
 
 ## 구성
 
@@ -46,8 +48,11 @@ duration                  1920s           1680s           -12% ▲ better
 eval-harness/
 ├── run_eval.py, grade.py, compare.py    평소에 쓰는 명령
 ├── eval_runtime.py                      평가 런타임 설정
-├── graders/       규칙 기반 채점 모듈과 cost.py
-├── config/        scenarios.yaml, pricing.yaml, runtime_configs.yaml,
+├── graders/       규칙 기반 채점 모듈, cost.py, 정답지 체크
+│                  (factcheck.py, llm.py: 정답지 체크가 부르는 Bedrock 모델)
+├── answer_keys/   데이터셋별 정답지, build_answer_key.py 로 생성
+├── sanity/        사람이 확인한 gold case 로 정답지 체크 검증 (유료)
+├── config/        scenarios.yaml, pricing.yaml, llm.yaml, runtime_configs.yaml,
 │                  eval.env (git 제외, 로컬 전용)
 ├── tests/         pytest 테스트와 fixture
 └── eval_results/  모든 실행, 채점, 비교 결과 (git 제외)

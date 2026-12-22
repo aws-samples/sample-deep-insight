@@ -150,6 +150,17 @@ def test_scenarios_point_to_existing_files():
     for name, s in scenarios.items():
         assert (here / s["csv"]).is_file(), name
         assert s["upload"] and all((here / f).is_file() for f in s["upload"]), name
+        if s.get("answer_key"):
+            assert (here / s["answer_key"]).is_file(), name
+            # the answers must never reach the agents: not uploaded, not in the image
+            assert not any("answer_key" in f or "ground_truth" in f for f in s["upload"]), name
+            assert (here / s["answer_key"]).resolve().is_relative_to(here), f"{name}: answer key outside eval-harness/"
+
+
+def test_grader_model_has_a_pricing_entry():
+    from graders import llm
+    model = yaml.safe_load((llm.CONFIG / "llm.yaml").read_text(encoding="utf-8"))["model"]
+    assert cost.price_for(model, cost.load_pricing()) is not None, f"add {model} to pricing.yaml"
 
 
 def test_every_scenario_has_a_split():

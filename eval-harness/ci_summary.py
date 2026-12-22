@@ -48,6 +48,14 @@ def mean(vals, fmt):
     return fmt(m) + (f" (n={len(vals)})" if len(vals) > 1 else "")
 
 
+def factcheck_state(runs):
+    if any(s.get("factcheck_error") for _, _, s in runs):
+        return "error"
+    if any(s.get("factcheck_skipped") for _, _, s in runs):
+        return "not run"
+    return None
+
+
 def column(side_dir):
     runs = runs_of(side_dir)
     if not runs:
@@ -63,6 +71,13 @@ def column(side_dir):
         "Duration": mean([r.get("duration_s") / 60 for r, _, _ in runs if r.get("duration_s") is not None],
                          lambda m: f"{m:.1f} min") or "re-download",
         "Cost (USD)": mean([s.get("cost_usd") for _, _, s in runs], lambda m: f"{m:.2f}"),
+        "Factcheck: facts correct": mean([s["facts_found"] for _, _, s in runs if "facts_found" in s],
+                                         lambda m: f"{m:.1f} of {next(s['facts_total'] for _, _, s in runs if 'facts_total' in s)}")
+                                    or factcheck_state(runs),
+        "Factcheck: wrong (confirmed)": count(runs, lambda r: (r[2].get("factcheck_wrong_confirmed") or 0) > 0)
+                                        + " sessions" if any("facts_found" in s for _, _, s in runs) else None,
+        "Factcheck: to review": mean([s["factcheck_needs_review"] for _, _, s in runs if "factcheck_needs_review" in s],
+                                     lambda m: f"{m:.1f}"),
         "Code commit": one(f"`{c['evaluated_commit'][:7]}`" for _, c, _ in runs if c.get("evaluated_commit")),
         "Runtime version": one(f"v{c['runtime_version']}" for _, c, _ in runs if c.get("runtime_version"))
                            or ("unknown (re-grade)" if any(c.get("runtime_note") for _, c, _ in runs) else None),
@@ -79,6 +94,9 @@ def column(side_dir):
     else:
         reasons = sorted({x for _, _, s in runs for x in (s.get("core_fail_reasons") or [])})
         col["Rules: fail reasons (any session)"] = ", ".join(reasons) or None
+    wrong = sorted({x for _, _, s in runs for x in (s.get("factcheck_wrong_ids") or [])})
+    if wrong:
+        col["Factcheck: wrong facts"] = ", ".join(f"`{x}`" for x in wrong)
     return col
 
 
@@ -101,6 +119,9 @@ def main():
             for field in ("error", "archive_error"):
                 if run.get(field):
                     print(f"\n{name} {field}: `{run[field]}`")
+        for _, _, scores in runs_of(d):
+            if scores.get("factcheck_error"):
+                print(f"\n{name} factcheck_error: `{scores['factcheck_error']}`")
     if args.compare and Path(args.compare).is_file():
         print("\n" + Path(args.compare).read_text(encoding="utf-8"))
 

@@ -128,3 +128,16 @@ def test_summary_several_sessions_and_the_comparison(tmp_path, monkeypatch, caps
     assert "| Sessions | 1 | 2 |" in out and "| Rules: core_pass | 0/1 | 1/2 |" in out
     assert "3.00 (n=2)" in out and "| Runtime version | v7 | v8 |" in out
     assert out.rstrip().endswith("## Eval comparison: baseline vs candidate")
+
+
+def test_summary_shows_the_fact_check(tmp_path, monkeypatch, capsys):
+    fc = {"facts_found": 12, "facts_total": 44, "factcheck_wrong_confirmed": 1, "factcheck_wrong_ids": ["sydney_revenue"],
+          "factcheck_needs_review": 2}
+    write_run(tmp_path / "candidate", "r-1", scores={**OK, **fc})
+    write_run(tmp_path / "baseline", "r-1", scores={**OK, "factcheck_skipped": True})
+    monkeypatch.setattr("sys.argv", ["ci_summary.py", str(tmp_path / "baseline"), str(tmp_path / "candidate")])
+    ci_summary.main()
+    out = capsys.readouterr().out
+    assert "| Factcheck: facts correct | not run | 12.0 of 44 |" in out
+    assert "| Factcheck: wrong (confirmed) | - | 1/1 sessions |" in out
+    assert "| Factcheck: wrong facts | - | `sydney_revenue` |" in out
