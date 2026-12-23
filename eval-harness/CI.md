@@ -8,8 +8,8 @@ The evaluation runs only for a pull request with one of two labels:
 
 | Label | Sessions per side | Result |
 |---|---|---|
-| `evaluation_needed` (smoke) | 1 | fails only on hard failures (below) |
-| `evaluation_compare` | `EVAL_COMPARE_REPEAT`, default 3 | the compare.py table; does not fail on scores |
+| `evaluation_needed` (smoke) | 1 | fails on an unfinished run, broken output or a wrong fact (below) |
+| `evaluation_compare` | `EVAL_COMPARE_REPEAT`, default 3 | the compare.py table; fails on broken output or a wrong fact in any candidate session, not on score thresholds |
 
 It starts when the label is added to an open pull request, or when a pull
 request is opened with it.
@@ -82,7 +82,8 @@ evaluation_needed / evaluation_compare label (or manual run)
                    OIDC role that can only call the grader model on Bedrock)
        Rules on every session → Factcheck (answer key, every session)
        → LLM Judge → Pairwise → compare.py baseline vs candidate
-       → hard-failure check on the candidate
+       → candidate check: unfinished run, broken output, wrong facts
+       → scores.json + factcheck.json stored next to the S3 copies
        → job summary (both columns + comparison), `eval-scores` artifact, commit status
 ```
 
@@ -255,11 +256,19 @@ reported as `download_failed`.
   - Rules (`grade.py`) on every session of both sides, written to each run
     folder's `scores.json`. `core_pass` is reported, not gating: its thresholds
     (match rates, recompute counts) move from run to run.
-  - `ci_gate.py` fails the job only on hard failures of a candidate session:
-    the run did not complete or `job_status.json` is not Success, required
-    artifacts are missing, or the report has `[n]` references with no
-    citation. Smoke: every candidate session must pass. Compare: reported
-    only.
+  - `ci_gate.py` checks every candidate session for three kinds of problem:
+    - run: the run did not complete or `job_status.json` is not Success
+    - output: required artifacts are missing, or the report has `[n]`
+      references with no citation
+    - facts: the fact check confirmed a wrong statement, a required fact
+      (`required_facts`, default `total_revenue`) was not stated correctly, or
+      the check failed. A skipped check (no grade role) is not a problem.
+
+    Smoke fails on any of them. Compare fails on output and facts (a wrong
+    report is wrong however many sessions there are) but not on run, since an
+    unfinished session is a failed sample in the table. The first reason goes
+    into the commit status, e.g. "Evaluation failed: wrong facts:
+    total_revenue". The ratio thresholds of `core_pass` are shown, not gating.
   - `compare.py eval_results/ci/baseline eval_results/ci/candidate`: rates
     with Wilson intervals, means ± std, Δ with a bootstrap interval (▲/▼ only
     with at least 5 a side), pass^k. It goes under the table in the job
@@ -273,8 +282,8 @@ reported as `download_failed`.
     answer. A statement is `wrong_confirmed` only when code and the model both
     say wrong (that fails `core_pass`, like a missing required fact); when they
     disagree it is `needs_review`. Results are cached in `factcheck.json` per
-    report and checker version. The step fails only if the check could not run
-    at all. Answer keys: `answer_keys/<dataset>.json`, built from the data by
+    report and checker version. The Factcheck step itself fails only if the
+    check could not run at all; wrong facts fail the candidate check above. Answer keys: `answer_keys/<dataset>.json`, built from the data by
     `answer_keys/build_answer_key.py`; scenarios point to them with
     `answer_key`. They are never uploaded, so the agents cannot see them.
     Model and settings: `config/llm.yaml` (`graders/llm.py`, shared with the
@@ -283,13 +292,22 @@ reported as `download_failed`.
     print Hello World.
   - `ci_summary.py`: one column per side; with one session the session's own
     values, with several the counts (completed, Success, core_pass) and means
-    (duration, cost), plus the S3 copy folder.
+    (duration, cost), plus the S3 copy folder. Then a **Factcheck** table per
+    side: each answer-key fact the reports stated, what they said, the answer,
+    the verdicts and a quote, wrong ones first.
+  - **Where the details are.** Each run folder keeps `scores.json` (every
+    grader, `core_pass` and its reasons) and `factcheck.json` (every statement
+    the fact check looked at: quote, stated value, code verdict, the model's
+    reason, final status). Both are in the `eval-scores` artifact (14 days)
+    and, through `ci_store_scores.py`, next to the session copy in S3:
+    `eval-harness/runs/<run>/<side>/<i>/scores.json`, `factcheck.json`.
 - **Commit status** `Eval harness / evaluated commit`: pending ("Queued")
   from `queued`, pending ("Analysis running") when `analysis` starts, failure
   or error if it does not complete, success, failure or error when `grade`
   ends, and error from `cancelled`. Success says which it was: "Smoke passed
-  (1 session per side): no hard failures. Not a comparison." or "Compared n
-  sessions per side; see the summary."
+  (1 session per side): run, output and facts OK. Not a comparison." or
+  "Compared n sessions per side; no wrong facts."; a failure gives the first
+  reason from `ci_gate.py`.
 - **AWS account ID stays out of GitHub.** The repository is public, so logs,
   job summaries and artifacts can be read by any signed-in user. The two ARNs
   are environment secrets (printed as `***`), the account ID is masked with
@@ -348,7 +366,8 @@ for at most 2 hours, and a grade role that only
 `repo:aws-samples/sample-deep-insight:environment:eval-harness-grade` can
 assume, for at most 1 hour, allowed to call only the grader model
 (`GraderModelId`, default `global.openai.gpt-6-astra`; keep it equal to
-`config/llm.yaml`). The analysis role can invoke the evaluation Runtime, read its
+`config/llm.yaml`) and to put files under `eval-harness/runs/` (the grading
+results; no reads, no deletes). The analysis role can invoke the evaluation Runtime, read its
 configuration, put and get `uploads/eval-*`, `deep-insight/feedback/*` and
 `eval-harness/runs/*` (the session copies), and list and get
 `deep-insight/fargate_sessions/*`. It cannot delete anything and cannot

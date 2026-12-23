@@ -6,7 +6,8 @@ Description: >-
   the evaluation Runtime and read/write the S3 prefixes run_eval.py uses; it
   cannot invoke the Runtime that serves users. The grade role, for the
   `eval-harness-grade` environment (no approval), can only call the grader
-  model on Bedrock (config/llm.yaml).
+  model on Bedrock (config/llm.yaml) and put grading results under
+  eval-harness/runs/.
 
 Parameters:
   EvalRuntimeArn:
@@ -119,12 +120,13 @@ Resources:
                       - eval-harness/runs/*
 
   # The grade job runs without approval, so this role gets the least that
-  # graders need: calls to one model, nothing in S3, no Runtime.
+  # graders need: calls to one model, putting results under eval-harness/runs/,
+  # no Runtime, no reads or deletes in S3.
   EvalGradeRole:
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Ref GradeRoleName
-      Description: GitHub Actions eval-harness-grade environment; the grader model on Bedrock only
+      Description: GitHub Actions eval-harness-grade environment; the grader model on Bedrock and eval-harness/runs/ puts only
       MaxSessionDuration: 3600
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
@@ -150,6 +152,12 @@ Resources:
                   # a global profile routes to the model in any region
                   - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/${GraderFoundationModel}
                   - !Sub arn:${AWS::Partition}:bedrock:::foundation-model/${GraderFoundationModel}
+              - Sid: StoreScoresWithTheRunCopies
+                # ci_store_scores.py: scores.json and factcheck.json next to each
+                # session's copy under eval-harness/runs/. Put only, nothing else.
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${BucketName}/eval-harness/runs/*
               - Sid: CheckTheGraderModel
                 # llm.check_available() before the first call
                 Effect: Allow

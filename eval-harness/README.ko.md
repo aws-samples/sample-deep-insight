@@ -18,7 +18,7 @@ Bedrock의 모델(`config/llm.yaml`)이 리포트를 읽고 `answer_keys/<datase
 `candidate`, `baseline` endpoint에 올리고(`build_image.py`), GitHub OIDC로 같은 시나리오를
 두 endpoint에서 실행합니다(`ci_runs.py` → `run_eval.py --no-grade`). 세션마다 Runtime 버킷의
 `eval-harness/runs/` 아래에 복사본을 남깁니다. 이어서 `grade` job이 규칙 검사(`grade.py`) → Factcheck →
-LLM Judge → Pairwise와 `compare.py`를 실행하고, 명백한 고장(실행 미완료, 필수 산출물 누락, 깨진 `[n]`)일 때만
+LLM Judge → Pairwise와 `compare.py`를 실행하고, 실행 미완료, 필수 산출물 누락, 깨진 `[n]`, 정답지 체크에서 틀린 사실이 나오면
 실패로 처리합니다. 세션 하나는 실행마다 흔들림이 커서 점수로 판정하지 않습니다. Factcheck는 모든 세션에 돌고
 (grade job 전용 environment로 승인 없이 Bedrock을 씁니다), LLM Judge와 Pairwise는 아직 진입점만 있습니다.
 설정과 자세한 내용은 [CI.md](CI.md)에 있습니다.

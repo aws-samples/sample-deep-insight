@@ -428,13 +428,21 @@ jobs:
         run: |
           python compare.py eval_results/ci/baseline eval_results/ci/candidate --scenario "$SCENARIO" \
             --out results/compare.md > /dev/null
-      - name: Hard failures (candidate)
-        run: python ci_gate.py eval_results/ci/candidate --mode "$MODE" | tee results/gate.log
+      # Fails on a run that did not finish (smoke only), missing artifacts, broken
+      # [n], or the fact check: a wrong fact or a required fact not stated
+      # correctly. Not on the ratio thresholds of core_pass (#179).
+      - name: Check the candidate (run, output, facts)
+        run: python ci_gate.py eval_results/ci/candidate --mode "$MODE" --reason-file results/gate_reason.txt | tee results/gate.log
       - name: Summary
         if: always() && env.MODE != ''
         run: |
-          python ci_summary.py eval_results/ci/baseline eval_results/ci/candidate \
+          python ci_summary.py eval_results/ci/baseline eval_results/ci/candidate --scenario "$SCENARIO" \
             --compare results/compare.md >> "$GITHUB_STEP_SUMMARY"
+      # scores.json and factcheck.json next to each session's S3 copy, so the
+      # record outlives the 14-day artifact.
+      - name: Store the grading results with the S3 copies
+        if: always() && env.MODE != '' && env.HAS_GRADE_ROLE == 'true'
+        run: python ci_store_scores.py eval_results/ci/baseline eval_results/ci/candidate
       - name: Upload scores and logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -453,13 +461,16 @@ jobs:
         env:
           JOB_STATUS: ${{ job.status }}
         run: |
-          if [ "$MODE" = compare ]; then ok="Compared $REPEAT sessions per side; see the summary."
-          else ok="Smoke passed (1 session per side): no hard failures. Not a comparison."; fi
+          if [ "$MODE" = compare ]; then ok="Compared $REPEAT sessions per side; no wrong facts. See the summary."
+          else ok="Smoke passed (1 session per side): run, output and facts OK. Not a comparison."; fi
+          # ci_gate.py writes why it failed (e.g. "wrong facts: total_revenue").
+          reason=$(head -1 eval-harness/results/gate_reason.txt 2>/dev/null || true)
           case "$JOB_STATUS" in
             success) state=success; desc="$ok" ;;
             cancelled) state=error; desc="Evaluation was cancelled." ;;
-            *) state=failure; desc="Evaluation failed on this commit." ;;
+            *) state=failure; desc="Evaluation failed${reason:+: $reason}" ;;
           esac
+          desc=${desc:0:140}
           gh api "repos/$REPO/statuses/$SHA" \
             -f state="$state" -f context="$STATUS_CONTEXT" \
             -f description="$desc" -f target_url="$RUN_URL"

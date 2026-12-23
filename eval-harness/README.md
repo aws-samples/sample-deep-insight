@@ -23,9 +23,10 @@ evaluation Runtime (`build_image.py`, `candidate` and `baseline`), runs the
 same scenario on both through GitHub OIDC (`ci_runs.py` → `run_eval.py
 --no-grade`) and keeps a copy of each session under `eval-harness/runs/` in
 the Runtime's bucket. A `grade` job then runs Rules (`grade.py`) → Factcheck →
-LLM Judge → Pairwise and `compare.py`, and fails only on hard failures (a run
-that did not complete, missing artifacts, broken `[n]` references): one
-session varies too much from run to run to judge by its scores. Factcheck runs
+LLM Judge → Pairwise and `compare.py`, and fails on a run that did not
+complete, missing artifacts, broken `[n]` references or a fact the report got
+wrong (the answer-key fact check), not on score thresholds: one session varies
+too much from run to run to judge by its scores. Factcheck runs
 on every session (the grade job's own environment gives it Bedrock access
 without a second approval); LLM Judge and Pairwise are still entry points.
 Setup and details: [CI.md](CI.md).

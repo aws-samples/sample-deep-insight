@@ -83,24 +83,35 @@ OK = {"core_pass": False, "all_required_ok": True, "broken_citation_refs": 0, "c
       "core_fail_reasons": ["match_rate"]}
 
 
-def test_gate_fails_only_on_hard_failures(tmp_path):
-    ok = write_run(tmp_path, "r-1", scores=OK)                          # core_pass false: not a hard failure
+def test_gate_problems_by_kind(tmp_path):
+    ok = write_run(tmp_path, "r-1", scores=OK)                          # core_pass false alone is not a problem
     assert ci_gate.problems(ok) == []
     broken = write_run(tmp_path, "r-2", scores={**OK, "broken_citation_refs": 2})
-    assert ci_gate.problems(broken) == ["2 broken [n] references"]
+    assert ci_gate.problems(broken) == [("output", "2 broken [n] references")]
     failed = write_run(tmp_path, "r-3", run={"status": "timeout", "job_status": None}, scores=OK)
-    assert ci_gate.problems(failed) == ["run status timeout", "job_status missing"]
-    assert ci_gate.problems(write_run(tmp_path, "r-4")) == ["not graded"]
+    assert [k for k, _ in ci_gate.problems(failed)] == ["run", "run"]
+    assert ci_gate.problems(write_run(tmp_path, "r-4")) == [("run", "not graded")]
+    wrong = write_run(tmp_path, "r-5", scores={**OK, "factcheck_wrong_confirmed": 3, "factcheck_wrong_ids": ["total_revenue"],
+                                                "required_facts_missing": ["total_revenue"]})
+    assert ci_gate.problems(wrong) == [("facts", "wrong facts: total_revenue"),
+                                       ("facts", "required facts not stated correctly: total_revenue")]
+    skipped = write_run(tmp_path, "r-6", scores={**OK, "factcheck_skipped": True})  # no grader role: not a failure
+    assert ci_gate.problems(skipped) == []
 
 
 def test_gate_modes(tmp_path, monkeypatch, capsys):
     side = tmp_path / "candidate"
     write_run(side, "r-1", scores=OK)
-    write_run(side, "r-2", scores={**OK, "all_required_ok": False})
-    for mode, rc in (("smoke", 1), ("compare", 0)):
+    write_run(side, "r-2", run={"status": "timeout"}, scores=OK)
+    for mode, rc in (("smoke", 1), ("compare", 0)):          # an unfinished session is a failed sample in compare
         monkeypatch.setattr("sys.argv", ["ci_gate.py", str(side), "--mode", mode])
         assert ci_gate.main() == rc
-    assert "1/2 candidate runs without hard failures" in capsys.readouterr().out
+    write_run(side, "r-3", scores={**OK, "factcheck_wrong_confirmed": 1, "factcheck_wrong_ids": ["avg_order_value"]})
+    reason = tmp_path / "reason.txt"
+    monkeypatch.setattr("sys.argv", ["ci_gate.py", str(side), "--mode", "compare", "--reason-file", str(reason)])
+    assert ci_gate.main() == 1                               # a wrong fact fails compare too
+    assert reason.read_text().strip() == "wrong facts: avg_order_value"
+    assert "1/3 candidate runs without problems" in capsys.readouterr().out
 
 
 def test_summary_one_session_per_side(tmp_path, monkeypatch, capsys):
@@ -112,7 +123,7 @@ def test_summary_one_session_per_side(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "| Session | baseline-s | candidate-s |" in out
     assert "| S3 copy | `eval-harness/runs/x-pr1/baseline/` | `eval-harness/runs/x-pr1/candidate/` |" in out
-    assert "| Rules: core_pass | 0/1 | 0/1 |" in out and "| Duration | 10.0 min | 10.0 min |" in out
+    assert "| core_pass (rules + factcheck) | 0/1 | 0/1 |" in out and "| Duration | 10.0 min | 10.0 min |" in out
 
 
 def test_summary_several_sessions_and_the_comparison(tmp_path, monkeypatch, capsys):
@@ -125,7 +136,7 @@ def test_summary_several_sessions_and_the_comparison(tmp_path, monkeypatch, caps
                                      "--compare", str(tmp_path / "compare.md")])
     ci_summary.main()
     out = capsys.readouterr().out
-    assert "| Sessions | 1 | 2 |" in out and "| Rules: core_pass | 0/1 | 1/2 |" in out
+    assert "| Sessions | 1 | 2 |" in out and "| core_pass (rules + factcheck) | 0/1 | 1/2 |" in out
     assert "3.00 (n=2)" in out and "| Runtime version | v7 | v8 |" in out
     assert out.rstrip().endswith("## Eval comparison: baseline vs candidate")
 
@@ -138,6 +149,38 @@ def test_summary_shows_the_fact_check(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("sys.argv", ["ci_summary.py", str(tmp_path / "baseline"), str(tmp_path / "candidate")])
     ci_summary.main()
     out = capsys.readouterr().out
-    assert "| Factcheck: facts correct | not run | 12.0 of 44 |" in out
-    assert "| Factcheck: wrong (confirmed) | - | 1/1 sessions |" in out
-    assert "| Factcheck: wrong facts | - | `sydney_revenue` |" in out
+    assert "| Factcheck: facts stated correctly | not run | 12 |" in out
+    assert "| Factcheck: facts stated wrongly | - | 1 |" in out
+
+
+def test_summary_factcheck_section(tmp_path, monkeypatch, capsys):
+    run = write_run(tmp_path / "candidate", "r-1", scores=OK)
+    rec = lambda fid, stated, status, quote="q": {"fact_id": fid, "status": status, "adjudication": {"reason": "r"},
+                                                  "statement": {"stated": stated, "subject": "", "quote": quote}}
+    (run / "factcheck.json").write_text(json.dumps({"records": [
+        rec("order_count", "2,987건", "correct"), rec("total_revenue", "19,733.25", "out_of_scope"),
+        rec("total_revenue", "111,065.13 USD", "wrong_confirmed", "총 매출액은 111,065.13 USD [1]")]}, ensure_ascii=False))
+    write_run(tmp_path / "baseline", "r-1", scores=OK)
+    monkeypatch.setattr("sys.argv", ["ci_summary.py", str(tmp_path / "baseline"), str(tmp_path / "candidate"),
+                                     "--scenario", "jungle_market_simple"])
+    ci_summary.main()
+    out = capsys.readouterr().out.split("### Factcheck", 1)[1]
+    lines = [l for l in out.splitlines() if l.startswith("| `")]
+    # wrong first, out-of-scope figures not shown as what the report says, the answer next to it
+    assert lines[0] == "| `total_revenue` | 111,065.13 USD | 110,270.26 USD | wrong_confirmed 1, out_of_scope 1 | 총 매출액은 111,065.13 USD [1] |"
+    assert lines[1].startswith("| `order_count` | 2,987건 | 2,987 | correct 1 |")
+
+
+def test_scores_go_next_to_the_s3_copy(tmp_path, capsys):
+    import ci_store_scores
+    side = tmp_path / "candidate"
+    d = write_run(side, "r-1", run={"archive_s3_key": "eval-harness/runs/x-pr1/candidate/1/"}, scores=OK,
+                  cfg={"bucket": "deep-insight-logs-us-west-2-<aws-account-id>"})
+    (d / "factcheck.json").write_text("{}")
+    write_run(side, "r-2", scores=OK)                                  # no S3 copy: skipped, reported
+    uploads = []
+    s3 = types.SimpleNamespace(upload_file=lambda path, bucket, key: uploads.append((bucket, key)))
+    assert ci_store_scores.store(s3, [side], "111122223333") == 1
+    assert uploads == [("deep-insight-logs-us-west-2-111122223333", "eval-harness/runs/x-pr1/candidate/1/scores.json"),
+                       ("deep-insight-logs-us-west-2-111122223333", "eval-harness/runs/x-pr1/candidate/1/factcheck.json")]
+    assert "r-2: no S3 copy" in capsys.readouterr().out
