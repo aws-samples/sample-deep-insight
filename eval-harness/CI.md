@@ -8,8 +8,8 @@ The evaluation runs only for a pull request with one of two labels:
 
 | Label | Sessions per side | Result |
 |---|---|---|
-| `evaluation_needed` (smoke) | 1 | fails only on hard failures (below) |
-| `evaluation_compare` | `EVAL_COMPARE_REPEAT`, default 3 | the compare.py table; does not fail on scores |
+| `evaluation_needed` (smoke) | 1 | fails on an unfinished run, broken output or a wrong fact (below) |
+| `evaluation_compare` | `EVAL_COMPARE_REPEAT`, default 3 | the compare.py table; fails on broken output or a wrong fact in any candidate session, not on score thresholds |
 
 It starts when the label is added to an open pull request, or when a pull
 request is opened with it.
@@ -78,9 +78,12 @@ evaluation_needed / evaluation_compare label (or manual run)
          copy it to eval-harness/runs/<run>/<side>/<i>/ in the Runtime bucket
        → `eval-run` artifact (ci/baseline/<run>..., ci/candidate/<run>..., logs)
        → job output archive_prefix (eval-harness/runs/<run>/, no bucket)
-  → grade job     (needs: analysis, no AWS access)
-       Rules on every session (reported) → hard-failure check on the candidate
-       → compare.py baseline vs candidate → Factcheck → LLM Judge → Pairwise
+  → grade job     (needs: analysis, environment eval-harness-grade: no approval,
+                   OIDC role that can only call the grader model on Bedrock)
+       Rules on every session → Factcheck (answer key, every session)
+       → LLM Judge → Pairwise → compare.py baseline vs candidate
+       → candidate check: unfinished run, broken output, wrong facts
+       → scores.json + factcheck.json stored next to the S3 copies
        → job summary (both columns + comparison), `eval-scores` artifact, commit status
 ```
 
@@ -150,9 +153,19 @@ code.
 The two jobs run on separate runners. `needs: analysis` starts `grade` only
 after `analysis` succeeded, and the run folder travels between them as an
 artifact. Splitting them means a transient `grade` failure can be retried
-with "Re-run failed jobs" without repeating the analysis, AWS credentials and
-the environment approval apply only to `analysis`, and only `analysis` has to
-be serialized.
+with "Re-run failed jobs" without repeating the analysis, the approval applies
+only to `analysis`, and only `analysis` has to be serialized.
+
+Graders 2 to 4 (Factcheck, LLM Judge, Pairwise) call a model on Bedrock, so
+`grade` gets AWS credentials too, from its own environment
+`eval-harness-grade`. Every job that uses `eval-harness` waits for its own
+approval, so sharing that environment would ask for a second approval per
+evaluation; `eval-harness-grade` has no required reviewers, and its role can
+do nothing but call the one grader model (no S3, no Runtime). The trade-off:
+a workflow change in a pull request from this repository could get that role
+without approval, so the exposure is model spend, which the role limits to
+one model. Without the `EVAL_GRADE_ROLE_ARN` secret the model-graded steps are
+skipped with a notice instead of failing.
 
 A re-run uses the workflow and code of the original commit, so it does not pick
 up a grader fix pushed afterwards. To grade an existing session with fixed
@@ -243,26 +256,58 @@ reported as `download_failed`.
   - Rules (`grade.py`) on every session of both sides, written to each run
     folder's `scores.json`. `core_pass` is reported, not gating: its thresholds
     (match rates, recompute counts) move from run to run.
-  - `ci_gate.py` fails the job only on hard failures of a candidate session:
-    the run did not complete or `job_status.json` is not Success, required
-    artifacts are missing, or the report has `[n]` references with no
-    citation. Smoke: every candidate session must pass. Compare: reported
-    only.
+  - `ci_gate.py` checks every candidate session for three kinds of problem:
+    - run: the run did not complete or `job_status.json` is not Success
+    - output: required artifacts are missing, or the report has `[n]`
+      references with no citation
+    - facts: the fact check confirmed a wrong statement, a required fact
+      (`required_facts`, default `total_revenue`) was not stated correctly, or
+      the check failed. A skipped check (no grade role) is not a problem.
+
+    Smoke fails on any of them. Compare fails on output and facts (a wrong
+    report is wrong however many sessions there are) but not on run, since an
+    unfinished session is a failed sample in the table. The first reason goes
+    into the commit status, e.g. "Evaluation failed: wrong facts:
+    total_revenue". The ratio thresholds of `core_pass` are shown, not gating.
   - `compare.py eval_results/ci/baseline eval_results/ci/candidate`: rates
     with Wilson intervals, means ± std, Δ with a bootstrap interval (▲/▼ only
     with at least 5 a side), pass^k. It goes under the table in the job
     summary and into `eval-scores`.
-  - Factcheck, LLM Judge and Pairwise are entry points that receive the side
-    folders and print Hello World.
+  - **Factcheck** (`python -m graders.factcheck <side dirs> --scenario`): the
+    answer-key fact check on every session of both sides. The model gets the
+    fact definitions without the answers and quotes every statement the report
+    makes about them; code checks that each quote is in the report and
+    compares the number (display rounding, ratios as %, rankings by
+    position); mismatches and unclear scopes go back to the model with the
+    answer. A statement is `wrong_confirmed` only when code and the model both
+    say wrong (that fails `core_pass`, like a missing required fact); when they
+    disagree it is `needs_review`. Results are cached in `factcheck.json` per
+    report and checker version. The Factcheck step itself fails only if the
+    check could not run at all; wrong facts fail the candidate check above. Answer keys: `answer_keys/<dataset>.json`, built from the data by
+    `answer_keys/build_answer_key.py`; scenarios point to them with
+    `answer_key`. They are never uploaded, so the agents cannot see them.
+    Model and settings: `config/llm.yaml` (`graders/llm.py`, shared with the
+    LLM Judge and Pairwise later).
+  - LLM Judge and Pairwise are entry points that receive the side folders and
+    print Hello World.
   - `ci_summary.py`: one column per side; with one session the session's own
     values, with several the counts (completed, Success, core_pass) and means
-    (duration, cost), plus the S3 copy folder.
+    (duration, cost), plus the S3 copy folder. Then a **Factcheck** table per
+    side: each answer-key fact the reports stated, what they said, the answer,
+    the verdicts and a quote, wrong ones first.
+  - **Where the details are.** Each run folder keeps `scores.json` (every
+    grader, `core_pass` and its reasons) and `factcheck.json` (every statement
+    the fact check looked at: quote, stated value, code verdict, the model's
+    reason, final status). Both are in the `eval-scores` artifact (14 days)
+    and, through `ci_store_scores.py`, next to the session copy in S3:
+    `eval-harness/runs/<run>/<side>/<i>/scores.json`, `factcheck.json`.
 - **Commit status** `Eval harness / evaluated commit`: pending ("Queued")
   from `queued`, pending ("Analysis running") when `analysis` starts, failure
   or error if it does not complete, success, failure or error when `grade`
   ends, and error from `cancelled`. Success says which it was: "Smoke passed
-  (1 session per side): no hard failures. Not a comparison." or "Compared n
-  sessions per side; see the summary."
+  (1 session per side): run, output and facts OK. Not a comparison." or
+  "Compared n sessions per side; no wrong facts."; a failure gives the first
+  reason from `ci_gate.py`.
 - **AWS account ID stays out of GitHub.** The repository is public, so logs,
   job summaries and artifacts can be read by any signed-in user. The two ARNs
   are environment secrets (printed as `***`), the account ID is masked with
@@ -270,7 +315,8 @@ reported as `download_failed`.
   `<aws-account-id>` in the run folder's text files before the upload.
   Internal copies (S3, CloudWatch, local runs) keep the real values.
 - **Timeouts:** `analysis` 120 minutes (two build steps of 30, `run_eval.py
-  --timeout 3000`), `grade` 15 minutes.
+  --timeout 3000`), `grade` 30 minutes (Factcheck 15: about 2 model calls of
+  1 to 3 minutes per session).
 
 ### Configuration
 
@@ -292,6 +338,17 @@ deployment branch policy must allow the refs the workflow runs on: for
 `pull_request` events that is `refs/pull/<number>/merge`, so add the pattern
 `refs/pull/*/merge`; for manual runs, the selected branch.
 
+GitHub environment `eval-harness-grade` (for `grade`): **no required
+reviewers**, the same deployment branch policy (`main`, `refs/pull/*/merge`).
+
+| Name | Kind | Value |
+|---|---|---|
+| `EVAL_GRADE_ROLE_ARN` | secret | `GradeRoleArn` output of `infra/github-oidc.yaml` |
+| `EVAL_REGION` | variable | `us-west-2` |
+
+GitHub creates an environment the first time a job names it, with no rules;
+set the branch policy and the secret before relying on it.
+
 AWS side, once per account (`infra/github-oidc.yaml`):
 
 ```bash
@@ -305,7 +362,12 @@ aws cloudformation deploy --region us-west-2 \
 It creates the GitHub OIDC provider (skip with `CreateOidcProvider=false` if
 the account has one) and a role that only
 `repo:aws-samples/sample-deep-insight:environment:eval-harness` can assume,
-for at most 2 hours. The role can invoke the evaluation Runtime, read its
+for at most 2 hours, and a grade role that only
+`repo:aws-samples/sample-deep-insight:environment:eval-harness-grade` can
+assume, for at most 1 hour, allowed to call only the grader model
+(`GraderModelId`, default `global.openai.gpt-6-astra`; keep it equal to
+`config/llm.yaml`) and to put files under `eval-harness/runs/` (the grading
+results; no reads, no deletes). The analysis role can invoke the evaluation Runtime, read its
 configuration, put and get `uploads/eval-*`, `deep-insight/feedback/*` and
 `eval-harness/runs/*` (the session copies), and list and get
 `deep-insight/fargate_sessions/*`. It cannot delete anything and cannot
@@ -344,7 +406,7 @@ execution role).
 - Source zips are not cleaned up: each built commit leaves one in S3 (ECR
   expires images beyond the newest 100).
 - Evaluating `managed-agentcore/fargate-runtime/` changes (see above).
-- The real Factcheck, LLM Judge and Pairwise graders, Langfuse logging and a
+- The real LLM Judge and Pairwise graders, Langfuse logging and a
   merge-blocking verdict (#175).
 
 ## References

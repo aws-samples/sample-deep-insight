@@ -41,6 +41,26 @@ def _body(calcs, top_name):
     ]
 
 
+def statement(fact_id, quote, stated, number, unit, subject="", relation="none", scope="same", stated_scope="unstated"):
+    """One fact-check extraction entry, as the model would return it."""
+    return {"fact_id": fact_id, "quote": quote, "stated": stated, "number": number, "unit": unit, "subject": subject,
+            "relation": relation, "stated_scope": stated_scope, "scope": scope, "scope_reason": ""}
+
+
+def clean_extraction(drop=()):
+    """The fact-check extraction a correct model returns for make_clean_run's report."""
+    calcs, top = _calcs()
+    v = {c["id"]: c["value"] for c in calcs}
+    out = [
+        statement("order_count", f"총 {v['calc_002']:,.0f}건", f"{v['calc_002']:,.0f}건", v["calc_002"], "count"),
+        statement("total_revenue", f"총 매출은 ${v['calc_001']:,.2f}", f"${v['calc_001']:,.2f}", v["calc_001"], "USD"),
+        statement("avg_order_value", f"평균 주문 금액(AOV)은 ${v['calc_003']:,.2f}", f"${v['calc_003']:,.2f}", round(v["calc_003"], 2), "USD"),
+        statement("top_city_revenue", f"{top}의 매출이 ${v['calc_004']:,.2f}", f"${v['calc_004']:,.2f}", v["calc_004"], "USD", subject=top),
+        statement("customer_count", f"구매 고객 수는 {v['calc_005']:,.0f}명", f"{v['calc_005']:,.0f}명", v["calc_005"], "count"),
+    ]
+    return {"statements": [s for s in out if s["fact_id"] not in drop]}
+
+
 def write_docx(path, body, refs):
     import docx
     doc = docx.Document()

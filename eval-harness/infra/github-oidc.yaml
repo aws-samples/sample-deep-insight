@@ -1,10 +1,13 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   GitHub Actions access for the Deep Insight eval harness (eval-harness/CI.md):
-  a GitHub OIDC identity provider and one role that only the repository's
-  `eval-harness` environment can assume. The role can invoke the evaluation
-  Runtime and read/write the S3 prefixes run_eval.py uses; it cannot invoke
-  the Runtime that serves users.
+  a GitHub OIDC identity provider and two roles. The analysis role, for the
+  repository's `eval-harness` environment (required reviewers), can invoke
+  the evaluation Runtime and read/write the S3 prefixes run_eval.py uses; it
+  cannot invoke the Runtime that serves users. The grade role, for the
+  `eval-harness-grade` environment (no approval), can only call the grader
+  model on Bedrock (config/llm.yaml) and put grading results under
+  eval-harness/runs/.
 
 Parameters:
   EvalRuntimeArn:
@@ -27,6 +30,21 @@ Parameters:
   RoleName:
     Type: String
     Default: deep-insight-eval-harness-github
+  GradeEnvironment:
+    Type: String
+    Default: eval-harness-grade
+    Description: GitHub environment of the grade job (no required reviewers)
+  GradeRoleName:
+    Type: String
+    Default: deep-insight-eval-harness-grade
+  GraderModelId:
+    Type: String
+    Default: global.openai.gpt-6-astra
+    Description: Inference profile the graders call (config/llm.yaml model)
+  GraderFoundationModel:
+    Type: String
+    Default: openai.gpt-6-astra
+    Description: Foundation model behind that profile (the profile ID without its global./us. prefix)
 
 Conditions:
   MakeProvider: !Equals [!Ref CreateOidcProvider, "true"]
@@ -101,7 +119,57 @@ Resources:
                       - uploads/eval-*
                       - eval-harness/runs/*
 
+  # The grade job runs without approval, so this role gets the least that
+  # graders need: calls to one model, putting results under eval-harness/runs/,
+  # no Runtime, no reads or deletes in S3.
+  EvalGradeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref GradeRoleName
+      Description: GitHub Actions eval-harness-grade environment; the grader model on Bedrock and eval-harness/runs/ puts only
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepository}:environment:${GradeEnvironment}
+      Policies:
+        - PolicyName: eval-harness-grade
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: CallTheGraderModel
+                Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${GraderModelId}
+                  # a global profile routes to the model in any region
+                  - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/${GraderFoundationModel}
+                  - !Sub arn:${AWS::Partition}:bedrock:::foundation-model/${GraderFoundationModel}
+              - Sid: StoreScoresWithTheRunCopies
+                # ci_store_scores.py: scores.json and factcheck.json next to each
+                # session's copy under eval-harness/runs/. Put only, nothing else.
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${BucketName}/eval-harness/runs/*
+              - Sid: CheckTheGraderModel
+                # llm.check_available() before the first call
+                Effect: Allow
+                Action: [bedrock:GetInferenceProfile, bedrock:GetFoundationModel]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${GraderModelId}
+                  - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/${GraderFoundationModel}
+
 Outputs:
   RoleArn:
-    Description: Set as the eval-harness environment variable EVAL_AWS_ROLE_ARN
+    Description: Set as the eval-harness environment secret EVAL_AWS_ROLE_ARN
     Value: !GetAtt EvalHarnessRole.Arn
+  GradeRoleArn:
+    Description: Set as the eval-harness-grade environment secret EVAL_GRADE_ROLE_ARN
+    Value: !GetAtt EvalGradeRole.Arn

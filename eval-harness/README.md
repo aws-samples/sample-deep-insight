@@ -9,7 +9,10 @@ better":
 1. **Does core functionality still work?** → PASS / FAIL per run
 2. **What got better or worse, and by how much?** → before/after table
 
-This version grades with rules only: no model calls, so grading is free.
+Grading is rule-based and free by default. `grade.py --factcheck` adds the
+answer-key fact check, which calls a model on Bedrock (`config/llm.yaml`): it
+reads the report and checks every statement it makes about facts in
+`answer_keys/<dataset>.json`.
 The [Eval harness GitHub Actions workflow](CI.md) runs when a pull request
 gets the `evaluation_needed` label (smoke: one session per side) or the
 `evaluation_compare` label (three sessions per side and a comparison table),
@@ -20,11 +23,13 @@ evaluation Runtime (`build_image.py`, `candidate` and `baseline`), runs the
 same scenario on both through GitHub OIDC (`ci_runs.py` → `run_eval.py
 --no-grade`) and keeps a copy of each session under `eval-harness/runs/` in
 the Runtime's bucket. A `grade` job then runs Rules (`grade.py`) → Factcheck →
-LLM Judge → Pairwise and `compare.py`, and fails only on hard failures (a run
-that did not complete, missing artifacts, broken `[n]` references): one
-session varies too much from run to run to judge by its scores. Factcheck,
-LLM Judge and Pairwise are still entry points. Setup and details:
-[CI.md](CI.md).
+LLM Judge → Pairwise and `compare.py`, and fails on a run that did not
+complete, missing artifacts, broken `[n]` references or a fact the report got
+wrong (the answer-key fact check), not on score thresholds: one session varies
+too much from run to run to judge by its scores. Factcheck runs
+on every session (the grade job's own environment gives it Bedrock access
+without a second approval); LLM Judge and Pairwise are still entry points.
+Setup and details: [CI.md](CI.md).
 
 ## What it is
 
@@ -51,8 +56,11 @@ duration                  1920s           1680s           -12% ▲ better
 eval-harness/
 ├── run_eval.py, grade.py, compare.py    commands you run day to day
 ├── eval_runtime.py                      eval runtime setup
-├── graders/       rule-based scoring modules and cost.py
-├── config/        scenarios.yaml, pricing.yaml, runtime_configs.yaml,
+├── graders/       rule-based scoring modules, cost.py, and the fact check
+│                  (factcheck.py, llm.py: the Bedrock model it calls)
+├── answer_keys/   facts per dataset for the fact check, built by build_answer_key.py
+├── sanity/        fact check against a hand-checked gold case (paid)
+├── config/        scenarios.yaml, pricing.yaml, llm.yaml, runtime_configs.yaml,
 │                  eval.env (git-ignored, local only)
 ├── tests/         pytest suite and fixtures
 └── eval_results/  every run, grade and comparison (git-ignored)

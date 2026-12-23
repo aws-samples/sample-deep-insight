@@ -334,9 +334,15 @@ jobs:
     name: Grade (rules, factcheck, judge, pairwise)
     needs: analysis
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
+    # The graders that read reports call a model on Bedrock. This environment has
+    # no required reviewers (the analysis was approved already) and its role
+    # (infra/github-oidc.yaml, EvalGradeRole) can only call that model. Without
+    # the EVAL_GRADE_ROLE_ARN secret the model-graded steps are skipped.
+    environment: eval-harness-grade
     permissions:
       contents: read
+      id-token: write
       statuses: write
     env:
       GH_TOKEN: ${{ github.token }}
@@ -348,6 +354,8 @@ jobs:
       # Where the sessions were copied in the evaluation Runtime's bucket
       # (<prefix><side>/<i>/session/), for graders that read S3 directly.
       EVAL_ARCHIVE_PREFIX: ${{ needs.analysis.outputs.archive_prefix }}
+      AWS_REGION: ${{ vars.EVAL_REGION || 'us-west-2' }}
+      HAS_GRADE_ROLE: ${{ secrets.EVAL_GRADE_ROLE_ARN != '' }}
     defaults:
       run:
         shell: bash
@@ -389,27 +397,52 @@ jobs:
             python grade.py "$d" --scenario "$SCENARIO" --quiet && r=PASS || r=FAIL
             echo "$side $(basename "$d"): core_pass $r" | tee -a results/rules.log
           done
-      - name: Hard failures (candidate)
-        run: python ci_gate.py eval_results/ci/candidate --mode "$MODE" | tee results/gate.log
-      - name: Compare baseline and candidate
-        if: always() && env.MODE != ''
-        run: |
-          python compare.py eval_results/ci/baseline eval_results/ci/candidate --scenario "$SCENARIO" \
-            --out results/compare.md > /dev/null
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        if: env.HAS_GRADE_ROLE == 'true'
+        with:
+          role-to-assume: ${{ secrets.EVAL_GRADE_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: eval-harness-grade-${{ github.run_id }}
+          role-duration-seconds: 3600
+          mask-aws-account-id: true
+      # The answer-key fact check on every session of both sides (the baseline for
+      # comparison). Wrong facts count in core_pass and show in the summary; the
+      # step fails only if the check could not run at all.
       - name: Factcheck
-        timeout-minutes: 1
-        run: python graders/factcheck.py eval_results/ci/candidate | tee results/factcheck.log
+        timeout-minutes: 15
+        run: |
+          if [ "$HAS_GRADE_ROLE" != true ]; then
+            echo "::notice title=Factcheck skipped::the eval-harness-grade environment has no EVAL_GRADE_ROLE_ARN secret"
+            exit 0
+          fi
+          python -m graders.factcheck eval_results/ci/candidate eval_results/ci/baseline --scenario "$SCENARIO" \
+            | tee results/factcheck.log
       - name: LLM Judge
         timeout-minutes: 1
         run: python graders/judge.py --candidate eval_results/ci/candidate --baseline eval_results/ci/baseline | tee results/judge.log
       - name: Pairwise
         timeout-minutes: 1
         run: python graders/pairwise.py --candidate eval_results/ci/candidate --baseline eval_results/ci/baseline | tee results/pairwise.log
+      - name: Compare baseline and candidate
+        if: always() && env.MODE != ''
+        run: |
+          python compare.py eval_results/ci/baseline eval_results/ci/candidate --scenario "$SCENARIO" \
+            --out results/compare.md > /dev/null
+      # Fails on a run that did not finish (smoke only), missing artifacts, broken
+      # [n], or the fact check: a wrong fact or a required fact not stated
+      # correctly. Not on the ratio thresholds of core_pass (#179).
+      - name: Check the candidate (run, output, facts)
+        run: python ci_gate.py eval_results/ci/candidate --mode "$MODE" --reason-file results/gate_reason.txt | tee results/gate.log
       - name: Summary
         if: always() && env.MODE != ''
         run: |
-          python ci_summary.py eval_results/ci/baseline eval_results/ci/candidate \
+          python ci_summary.py eval_results/ci/baseline eval_results/ci/candidate --scenario "$SCENARIO" \
             --compare results/compare.md >> "$GITHUB_STEP_SUMMARY"
+      # scores.json and factcheck.json next to each session's S3 copy, so the
+      # record outlives the 14-day artifact.
+      - name: Store the grading results with the S3 copies
+        if: always() && env.MODE != '' && env.HAS_GRADE_ROLE == 'true'
+        run: python ci_store_scores.py eval_results/ci/baseline eval_results/ci/candidate
       - name: Upload scores and logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -418,6 +451,7 @@ jobs:
           path: |
             eval-harness/results/
             eval-harness/eval_results/ci/*/*/scores.json
+            eval-harness/eval_results/ci/*/*/factcheck.json
           if-no-files-found: warn
           retention-days: 14
       - name: Set final status
@@ -427,13 +461,16 @@ jobs:
         env:
           JOB_STATUS: ${{ job.status }}
         run: |
-          if [ "$MODE" = compare ]; then ok="Compared $REPEAT sessions per side; see the summary."
-          else ok="Smoke passed (1 session per side): no hard failures. Not a comparison."; fi
+          if [ "$MODE" = compare ]; then ok="Compared $REPEAT sessions per side; no wrong facts. See the summary."
+          else ok="Smoke passed (1 session per side): run, output and facts OK. Not a comparison."; fi
+          # ci_gate.py writes why it failed (e.g. "wrong facts: total_revenue").
+          reason=$(head -1 eval-harness/results/gate_reason.txt 2>/dev/null || true)
           case "$JOB_STATUS" in
             success) state=success; desc="$ok" ;;
             cancelled) state=error; desc="Evaluation was cancelled." ;;
-            *) state=failure; desc="Evaluation failed on this commit." ;;
+            *) state=failure; desc="Evaluation failed${reason:+: $reason}" ;;
           esac
+          desc=${desc:0:140}
           gh api "repos/$REPO/statuses/$SHA" \
             -f state="$state" -f context="$STATUS_CONTEXT" \
             -f description="$desc" -f target_url="$RUN_URL"

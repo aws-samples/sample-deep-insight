@@ -1,0 +1,24 @@
+# Model for the graders that read reports (graders/llm.py): the fact check
+# (graders/factcheck.py) now; the LLM judge and pairwise can use the same.
+# It runs on OpenAI models in Amazon Bedrock through the Converse API, a
+# different family from the Claude agents it grades, so it isn't scoring its
+# own family's writing.
+#
+# Candidates in us-west-2 (global cross-region inference profiles):
+#   global.openai.gpt-6-astra    $10 / $50 per 1M tokens (verified, Pricing API)
+# In another region, check what your account can call first:
+#   aws bedrock list-inference-profiles --region <region> | grep openai
+# The grader checks the model below before the first call and stops if it
+# isn't available there. CI's grade role (infra/github-oidc.yaml) may call
+# only this model; change GraderModelId there too.
+model: global.openai.gpt-6-astra
+# null = LLM_REGION, then EVAL_REGION (eval.env), then AWS_REGION / your AWS default region.
+region: null
+# Sent as outputConfig.effort. Set to null if the model rejects it.
+effort: high
+max_tokens: 32000
+max_retries: 4
+read_timeout: 600
+# Reports are 5-25K chars today. Over this the grader refuses to run instead
+# of truncating what it sees.
+max_report_chars: 200000

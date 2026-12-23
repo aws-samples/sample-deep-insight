@@ -9,13 +9,18 @@
 #                  with --allow-test; compare.py reports the two apart.
 # `upload` lists the local files run_eval.py puts in S3 (where the web app puts
 # uploads) for the runtime to read. `csv` is the local path the graders
-# recompute from (relative to eval-harness/).
+# recompute from and `answer_key` the facts the fact check compares against
+# (both relative to eval-harness/). Neither is uploaded, so the answers can't
+# reach the agents.
 #
 # hitl:          → feedback sent at each plan review, in order. Empty or
 #                  exhausted list = approve.
 # pass:          → thresholds for core_pass (defaults in grade.py DEFAULT_PASS):
 #                  min_recompute     calculations that must be re-derived from the CSV
 #                  min_cited_checked "number [n]" pairs that must be compared
+#                  required_facts    answer-key ids the fact check must find stated correctly
+#                                    (default [total_revenue]; only with grade.py --factcheck)
+#                  min_other_facts   of the remaining answer-key facts, how many must be found (default 0)
 #                  Set from real runs: half of the lowest count in a normal run.
 
 scenarios:
@@ -28,6 +33,7 @@ scenarios:
       - ../deep-insight-web/sample_data/jungle-market/jungle-market-sales.csv
       - ../deep-insight-web/sample_data/jungle-market/column_definitions.json
     csv: ../deep-insight-web/sample_data/jungle-market/jungle-market-sales.csv
+    answer_key: answer_keys/jungle_market.json
     query: |
       jungle-market-sales.csv 는 분석 파일이고, column_definitions.json은 컬럼에 대한 설명입니다.
       데이터에서 비즈니스 성장 기회를 발굴해줘:
@@ -46,6 +52,7 @@ scenarios:
     split: dev
     upload: *jungle_files
     csv: ../deep-insight-web/sample_data/jungle-market/jungle-market-sales.csv
+    answer_key: answer_keys/jungle_market.json
     query: |
       jungle-market-sales.csv 는 분석 파일이고, column_definitions.json은 컬럼에 대한 설명입니다.
       총 매출액, 주문 건수, 평균 주문 금액을 계산하고 카테고리별 매출 비중도 함께 보여줘. 결과물을 DOCX로 만들어줘.
@@ -59,6 +66,7 @@ scenarios:
     split: dev
     upload: *jungle_files
     csv: ../deep-insight-web/sample_data/jungle-market/jungle-market-sales.csv
+    answer_key: answer_keys/jungle_market.json
     query: |
       jungle-market-sales.csv 는 분석 파일이고, column_definitions.json은 컬럼에 대한 설명입니다.
       총 매출액, 주문 건수, 평균 주문 금액을 계산하고 카테고리별 매출 비중도 함께 보여줘. 결과물을 DOCX로 만들어줘.
@@ -71,6 +79,7 @@ scenarios:
     split: dev
     upload: *jungle_files
     csv: ../deep-insight-web/sample_data/jungle-market/jungle-market-sales.csv
+    answer_key: answer_keys/jungle_market.json
     query: |
       jungle-market-sales.csv is the data file and column_definitions.json describes the columns.
       Find business growth opportunities in the data: discover hidden customer patterns and segments,
@@ -93,6 +102,7 @@ scenarios:
       - ../managed-agentcore/data/yummy_food/kr/yummy-food-market.csv
       - ../managed-agentcore/data/yummy_food/kr/column_definitions.json
     csv: ../managed-agentcore/data/yummy_food/kr/yummy-food-market.csv
+    answer_key: answer_keys/yummy_food_kr.json
     query: |
       yummy-food-market.csv 는 분석 파일이고, column_definitions.json은 컬럼에 대한 설명입니다.
       매체별·카테고리별·상품별 광고 성과(CTR, 전환율, ROAS)를 분석해서 광고비가 어디서 효율적으로 쓰이고
@@ -111,6 +121,7 @@ scenarios:
       - ../managed-agentcore/data/yummy_food/en/yummy-food-market.csv
       - ../managed-agentcore/data/yummy_food/en/column_definitions.json
     csv: ../managed-agentcore/data/yummy_food/en/yummy-food-market.csv
+    answer_key: answer_keys/yummy_food_en.json
     query: |
       yummy-food-market.csv is the data file and column_definitions.json describes the columns.
       Analyze ad performance (CTR, conversion rate, ROAS) by media, category and product, find where
@@ -130,6 +141,7 @@ scenarios:
       - ../managed-agentcore/data/moon_market/kr/moon-market-fresh-food-sales.csv
       - ../managed-agentcore/data/moon_market/kr/column_definitions.json
     csv: ../managed-agentcore/data/moon_market/kr/moon-market-fresh-food-sales.csv
+    answer_key: answer_keys/moon_market_kr.json
     query: |
       moon-market-fresh-food-sales.csv 는 분석 파일이고, column_definitions.json은 컬럼에 대한 설명입니다.
       데이터에서 비즈니스 성장 기회를 발굴해줘:
@@ -149,6 +161,7 @@ scenarios:
       - ../managed-agentcore/data/moon_market/en/moon-market-fresh-food-sales.csv
       - ../managed-agentcore/data/moon_market/en/column_definitions.json
     csv: ../managed-agentcore/data/moon_market/en/moon-market-fresh-food-sales.csv
+    answer_key: answer_keys/moon_market_en.json
     query: |
       moon-market-fresh-food-sales.csv is the data file and column_definitions.json describes the columns.
       Find business growth opportunities in the data: discover hidden customer patterns and segments,

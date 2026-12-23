@@ -10,10 +10,15 @@ A run folder is what run_eval.py writes (or a manual download from S3):
 Usage:
     python grade.py <run_dir> --scenario jungle_market
     python grade.py <run_dir> --csv path/to.csv
+    python grade.py <run_dir> --scenario jungle_market --factcheck   # + answer-key fact check (paid)
 
-Rule graders only: no model calls.
+Without --factcheck: rule graders only, no model calls. --factcheck adds the
+answer-key fact check (graders/factcheck.py, a model on Bedrock, settings in
+config/llm.yaml) for scenarios with an `answer_key`; its result is cached in
+<run_dir>/factcheck.json, so grading the same report again costs nothing.
 """
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -30,6 +35,8 @@ from graders import cost  # noqa: E402
 DEFAULT_PASS = {
     "min_cited_checked": 5,      # "number [n]" pairs actually compared
     "min_recompute": 10,         # calculations actually re-derived from the CSV
+    "required_facts": ["total_revenue"],  # answer-key facts the report must state correctly
+    "min_other_facts": 0,        # answer-key facts besides the required ones
 }
 
 
@@ -41,12 +48,13 @@ def fail_reasons(scores, rules):
     """The single definition of "core functionality works" for a run.
 
     A check that produced no result is a failure, not a pass: a grader that
-    crashed, or found nothing it could check, proves nothing.
+    crashed, or found nothing it could check, proves nothing. Only a check that
+    was deliberately not run (the fact check without --factcheck) is skipped.
     """
     out = []
     if scores.get("status") not in (None, "completed"):
         out.append("status")
-    out += sorted(k for k in scores if k.endswith("_grader_error"))
+    out += sorted(k for k in scores if k.endswith("_grader_error") or k == "factcheck_error")
 
     def need(name, ok):
         if not ok:
@@ -60,6 +68,11 @@ def fail_reasons(scores, rules):
     need("citation_inside_number", scores.get("citation_inside_number", 0) == 0)
     need("recompute_supported", (scores.get("recompute_supported") or 0) >= rules["min_recompute"])
     need("recompute_match_rate", scores.get("recompute_match_rate") == 1.0)
+    if "facts_found_ids" in scores:  # the fact check ran
+        need("required_facts", not scores.get("required_facts_missing"))
+        need("other_facts_found", (scores.get("other_facts_found") or 0) >= rules["min_other_facts"])
+        # only statements both code and the adjudicating model call wrong; disagreements are needs_review
+        need("factcheck_wrong_confirmed", scores.get("factcheck_wrong_confirmed", 0) == 0)
     return out
 
 
@@ -79,6 +92,8 @@ def load_scenario(name):
     if s.get("split") not in SPLITS:
         raise SystemExit(f"scenario {name!r}: split must be one of {', '.join(SPLITS)}, not {s.get('split')!r}")
     s["csv"] = str((HERE / s["csv"]).resolve())
+    if s.get("answer_key"):
+        s["answer_key"] = str((HERE / s["answer_key"]).resolve())
     return s
 
 
@@ -87,7 +102,30 @@ def artifacts_dir(run_dir):
     return run_dir / "artifacts" if (run_dir / "artifacts").is_dir() else run_dir
 
 
-def grade_run(run_dir, csv_path=None, scenario=None):
+def run_factcheck(run_dir, adir, answer_key_path, factcheck_ctx, rules):
+    """Answer-key fact check, cached in factcheck.json by report hash and checker version."""
+    from graders import factcheck, llm
+    from graders.report import read_docx
+    client, cfg = factcheck_ctx
+    paragraphs = read_docx(Path(adir) / "final_report_with_citations.docx")
+    key_bytes = Path(answer_key_path).read_bytes()
+    digest = hashlib.sha256("\n".join(paragraphs).encode("utf-8")).hexdigest()
+    ver = factcheck.version(cfg, hashlib.sha256(key_bytes).hexdigest())
+    cache = Path(run_dir) / "factcheck.json"
+    if cache.is_file():
+        prev = json.loads(cache.read_text(encoding="utf-8"))
+        if prev.get("report_sha256") == digest and prev.get("version") == ver:
+            return factcheck.with_requirements(prev["metrics"], rules), factcheck.describe(prev["records"])
+    metrics, records, usages = factcheck.check(client, cfg, json.loads(key_bytes), paragraphs)
+    metrics["factcheck_cost_usd"] = llm.calls_cost(usages)
+    metrics["factcheck_version"] = ver
+    cache.write_text(json.dumps({"version": ver, "report_sha256": digest, "metrics": metrics, "records": records, "usage": usages},
+                                indent=2, ensure_ascii=False), encoding="utf-8")
+    return factcheck.with_requirements(metrics, rules), factcheck.describe(records)
+
+
+def grade_run(run_dir, csv_path=None, scenario=None, factcheck_ctx=None):
+    """Scores for one run folder. factcheck_ctx = (Bedrock client, llm.yaml config) runs the fact check."""
     run_dir = Path(run_dir)
     adir = artifacts_dir(run_dir)
 
@@ -109,6 +147,18 @@ def grade_run(run_dir, csv_path=None, scenario=None):
         details[name] = result.pop("details", [])
         scores.update(result)
 
+    rules = pass_rules(scenario)
+    answer_key = (scenario or {}).get("answer_key")
+    if answer_key and factcheck_ctx is None:
+        scores["factcheck_skipped"] = True
+    elif answer_key:
+        try:
+            metrics, details["factcheck"] = run_factcheck(run_dir, adir, answer_key, factcheck_ctx, rules)
+            scores.update(metrics)
+        except Exception as e:  # a failed check is reported, never silently passed
+            scores["factcheck_error"] = f"{type(e).__name__}: {e}"[:300]
+            details["factcheck"] = [scores["factcheck_error"]]
+
     usage_path = run_dir / "usage.json"
     if usage_path.is_file():
         c = cost.compute(json.loads(usage_path.read_text(encoding="utf-8")))
@@ -122,7 +172,7 @@ def grade_run(run_dir, csv_path=None, scenario=None):
             if k in meta:
                 scores[k] = meta[k]
 
-    failed = fail_reasons(scores, pass_rules(scenario))
+    failed = fail_reasons(scores, rules)
     # The Auditor passed a report the rule graders find a defect in: the defects
     # its engine exists to block (wrong cited value, broken [n], [n] inside a number).
     if scores.get("audit_present"):
@@ -142,6 +192,8 @@ def main():
     ap.add_argument("run_dir")
     ap.add_argument("--scenario")
     ap.add_argument("--csv")
+    ap.add_argument("--factcheck", action="store_true",
+                    help="also run the answer-key fact check (model calls on Bedrock; needs --scenario with an answer_key)")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
 
@@ -149,8 +201,16 @@ def main():
     if args.scenario:
         scenario = load_scenario(args.scenario)
         csv_path = csv_path or scenario["csv"]
+    ctx = None
+    if args.factcheck:
+        if not (scenario or {}).get("answer_key"):
+            ap.error("--factcheck needs --scenario with an answer_key in scenarios.yaml")
+        from graders import llm
+        cfg = llm.load_config()
+        llm.check_available(cfg)
+        ctx = (llm.make_client(cfg), cfg)
 
-    result = grade_run(args.run_dir, csv_path, scenario)
+    result = grade_run(args.run_dir, csv_path, scenario, factcheck_ctx=ctx)
     out = Path(args.run_dir) / "scores.json"
     out.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     if not args.quiet:
